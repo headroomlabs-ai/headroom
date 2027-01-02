@@ -19,6 +19,7 @@ import pytest
 try:
     from langchain_core.messages import (
         AIMessage,
+        ChatMessage,
         HumanMessage,
         SystemMessage,
         ToolMessage,
@@ -180,22 +181,34 @@ class TestHeadroomChatModel:
         assert openai_msgs[2]["tool_call_id"] == "call_123"
 
     def test_convert_messages_from_openai(self, mock_chat_model):
-        """Convert OpenAI format back to LangChain."""
+        """Optimized content goes back on the original LangChain messages."""
         from headroom.integrations import HeadroomChatModel
 
-        openai_msgs = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi there!"},
+        originals = [
+            SystemMessage(content="You are helpful."),
+            HumanMessage(content="Hello"),
+            ToolMessage(content="long output", tool_call_id="call_1", status="error"),
         ]
-
         model = HeadroomChatModel(mock_chat_model)
-        lc_msgs = model._convert_messages_from_openai(openai_msgs)
+        openai_msgs = model._convert_messages_to_openai(originals)
+        openai_msgs[2]["content"] = "short"
 
-        assert len(lc_msgs) == 3
-        assert isinstance(lc_msgs[0], SystemMessage)
-        assert isinstance(lc_msgs[1], HumanMessage)
-        assert isinstance(lc_msgs[2], AIMessage)
+        lc_msgs = model._convert_messages_from_openai(openai_msgs, originals)
+
+        assert lc_msgs[:2] == originals[:2]
+        assert lc_msgs[2] == originals[2].model_copy(update={"content": "short"})
+        assert originals[2].content == "long output"
+
+    def test_convert_messages_from_openai_keeps_originals_on_mismatch(self, mock_chat_model):
+        """Content is never put on a different message than it came from."""
+        from headroom.integrations import HeadroomChatModel
+
+        originals = [HumanMessage(content="Hello"), AIMessage(content="Hi")]
+        model = HeadroomChatModel(mock_chat_model)
+        openai_msgs = model._convert_messages_to_openai(originals)
+
+        assert model._convert_messages_from_openai(openai_msgs[1:], originals) == originals
+        assert model._convert_messages_from_openai(openai_msgs[::-1], originals) == originals
 
     def test_generate_applies_optimization(self, mock_chat_model, sample_messages):
         """_generate applies Headroom optimization."""
@@ -627,6 +640,65 @@ class TestOptimizeMessages:
 
 class TestIntegrationWithRealHeadroom:
     """Integration tests using real Headroom components (no mocking)."""
+
+    @pytest.mark.parametrize("entry_point", ["chat_model", "runnable", "optimize_messages"])
+    def test_only_content_changes(self, mock_chat_model, entry_point):
+        """Every entry point compresses content and keeps the rest of each message."""
+        from headroom.integrations import HeadroomChatModel, HeadroomRunnable, optimize_messages
+
+        log = "\n".join(f"INFO step {i} ok" for i in range(1500)) + "\nFATAL disk full"
+        messages = [
+            ChatMessage(role="developer", content="Never run rm."),
+            HumanMessage(content="Deploy it", name="alice"),
+            AIMessage(
+                content="",
+                id="ai-1",
+                additional_kwargs={"reasoning_content": "plan"},
+                tool_calls=[{"id": "call_1", "name": "deploy", "args": {"env": "prod"}}],
+            ),
+            ToolMessage(content="denied", tool_call_id="call_1", name="deploy", status="error"),
+            AIMessage(content="", tool_calls=[{"id": "call_2", "name": "logs", "args": {}}]),
+            ToolMessage(content=log, tool_call_id="call_2", artifact={"path": "app.log"}),
+        ]
+
+        if entry_point == "chat_model":
+            HeadroomChatModel(mock_chat_model)._generate(messages)
+            result = mock_chat_model._generate.call_args.args[0]
+        elif entry_point == "runnable":
+            result = HeadroomRunnable().as_runnable().invoke(messages)
+        else:
+            result, _ = optimize_messages(messages)
+
+        assert result[:-1] == messages[:-1]
+        assert len(result[-1].content) < len(log)
+        assert "FATAL disk full" in result[-1].content
+        assert result[-1] == messages[-1].model_copy(update={"content": result[-1].content})
+
+    @pytest.mark.parametrize("entry_point", ["chat_model", "runnable", "optimize_messages"])
+    @pytest.mark.parametrize("role", ["developer", "system"])
+    def test_chat_message_instructions_are_not_compressed(self, mock_chat_model, entry_point, role):
+        """Explicit instruction roles stay verbatim while a tool result still shrinks."""
+        from headroom.integrations import HeadroomChatModel, HeadroomRunnable, optimize_messages
+
+        log = "\n".join(f"INFO step {i} ok" for i in range(1500)) + "\nFATAL disk full"
+        messages = [
+            ChatMessage(role=role, content=f"Compare with this failed run:\n{log}"),
+            HumanMessage(content="What failed?"),
+            AIMessage(content="", tool_calls=[{"id": "call_1", "name": "logs", "args": {}}]),
+            ToolMessage(content=log, tool_call_id="call_1"),
+        ]
+
+        if entry_point == "chat_model":
+            HeadroomChatModel(mock_chat_model)._generate(messages)
+            result = mock_chat_model._generate.call_args.args[0]
+        elif entry_point == "runnable":
+            result = HeadroomRunnable().as_runnable().invoke(messages)
+        else:
+            result, _ = optimize_messages(messages)
+
+        assert result[:-1] == messages[:-1]
+        assert len(result[-1].content) < len(log)
+        assert "FATAL disk full" in result[-1].content
 
     def test_real_optimization_pipeline(self, sample_messages):
         """Test with real Headroom client (no API calls)."""

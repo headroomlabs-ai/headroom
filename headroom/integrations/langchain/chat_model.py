@@ -43,6 +43,7 @@ try:
     from langchain_core.messages import (
         AIMessage,
         BaseMessage,
+        ChatMessage,
         HumanMessage,
         SystemMessage,
         ToolMessage,
@@ -232,7 +233,8 @@ class HeadroomChatModel(BaseChatModel):
         """History of optimization metrics."""
         return self._metrics_history.copy()
 
-    def _convert_messages_to_openai(self, messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    @staticmethod
+    def _convert_messages_to_openai(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
         """Convert LangChain messages to OpenAI format for Headroom."""
         result = []
         for msg in messages:
@@ -263,6 +265,10 @@ class HeadroomChatModel(BaseChatModel):
                         "content": msg.content,
                     }
                 )
+            elif isinstance(msg, ChatMessage):
+                # Its type is always "chat"; the router needs the real role to
+                # protect developer and system instructions.
+                result.append({"role": msg.role, "content": msg.content})
             else:
                 # Generic fallback
                 result.append(
@@ -273,36 +279,25 @@ class HeadroomChatModel(BaseChatModel):
                 )
         return result
 
-    def _convert_messages_from_openai(self, messages: list[dict[str, Any]]) -> list[BaseMessage]:
-        """Convert OpenAI format messages back to LangChain format."""
-        result: list[BaseMessage] = []
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
+    @staticmethod
+    def _convert_messages_from_openai(
+        messages: list[dict[str, Any]], originals: Sequence[BaseMessage]
+    ) -> list[BaseMessage]:
+        """Put optimized content back on the LangChain messages it came from.
 
-            if role == "system":
-                result.append(SystemMessage(content=content))
-            elif role == "user":
-                result.append(HumanMessage(content=content))
-            elif role == "assistant":
-                tool_calls = []
-                if "tool_calls" in msg:
-                    for tc in msg["tool_calls"]:
-                        tool_calls.append(
-                            {
-                                "id": tc["id"],
-                                "name": tc["function"]["name"],
-                                "args": json.loads(tc["function"]["arguments"]),
-                            }
-                        )
-                result.append(AIMessage(content=content, tool_calls=tool_calls))
-            elif role == "tool":
-                result.append(
-                    ToolMessage(
-                        content=content,
-                        tool_call_id=msg.get("tool_call_id", ""),
-                    )
-                )
+        The pipeline edits content and keeps message positions. Building new
+        messages from the dicts would drop everything they do not carry: tool
+        status, names, IDs, artifacts, provider metadata and custom roles.
+        """
+        projected = HeadroomChatModel._convert_messages_to_openai(originals)
+        if [m.get("role") for m in messages] != [m["role"] for m in projected]:
+            return list(originals)
+        result: list[BaseMessage] = []
+        for msg, original in zip(messages, originals, strict=True):
+            content = msg.get("content", original.content)
+            if content != original.content:
+                original = original.model_copy(update={"content": content})
+            result.append(original)
         return result
 
     def _optimize_messages(
@@ -358,7 +353,7 @@ class HeadroomChatModel(BaseChatModel):
             self._metrics_history = self._metrics_history[-100:]
 
         # Convert back to LangChain format
-        optimized_messages = self._convert_messages_from_openai(result.messages)
+        optimized_messages = self._convert_messages_from_openai(result.messages, messages)
 
         return optimized_messages, metrics
 
@@ -868,29 +863,7 @@ class HeadroomRunnable:
             return input_data
 
         # Convert messages to OpenAI format
-        openai_messages = []
-        for msg in messages:
-            if isinstance(msg, SystemMessage):
-                openai_messages.append({"role": "system", "content": msg.content})
-            elif isinstance(msg, HumanMessage):
-                openai_messages.append({"role": "user", "content": msg.content})
-            elif isinstance(msg, AIMessage):
-                openai_messages.append({"role": "assistant", "content": msg.content})
-            elif isinstance(msg, ToolMessage):
-                openai_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": msg.tool_call_id,
-                        "content": msg.content,
-                    }
-                )
-            elif hasattr(msg, "type") and hasattr(msg, "content"):
-                openai_messages.append(
-                    {
-                        "role": msg.type,
-                        "content": msg.content,
-                    }
-                )
+        openai_messages = HeadroomChatModel._convert_messages_to_openai(messages)
 
         # Get model context limit
         model = "gpt-4o"  # Default model for estimation
@@ -921,26 +894,7 @@ class HeadroomRunnable:
         self._metrics_history.append(metrics)
 
         # Convert back to LangChain messages
-        output_messages: list[BaseMessage] = []
-        for msg in result.messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-
-            if role == "system":
-                output_messages.append(SystemMessage(content=content))
-            elif role == "user":
-                output_messages.append(HumanMessage(content=content))
-            elif role == "assistant":
-                output_messages.append(AIMessage(content=content))
-            elif role == "tool":
-                output_messages.append(
-                    ToolMessage(
-                        content=content,
-                        tool_call_id=msg.get("tool_call_id", ""),
-                    )
-                )
-
-        return output_messages
+        return HeadroomChatModel._convert_messages_from_openai(result.messages, messages)
 
 
 def optimize_messages(
@@ -981,35 +935,7 @@ def optimize_messages(
     pipeline = TransformPipeline(config=config, provider=provider)
 
     # Convert to OpenAI format
-    openai_messages = []
-    for msg in messages:
-        if isinstance(msg, SystemMessage):
-            openai_messages.append({"role": "system", "content": msg.content})
-        elif isinstance(msg, HumanMessage):
-            openai_messages.append({"role": "user", "content": msg.content})
-        elif isinstance(msg, AIMessage):
-            entry = {"role": "assistant", "content": msg.content}
-            if hasattr(msg, "tool_calls") and msg.tool_calls:
-                entry["tool_calls"] = [
-                    {
-                        "id": tc.get("id", ""),
-                        "type": "function",
-                        "function": {
-                            "name": tc.get("name", ""),
-                            "arguments": _tool_call_args_to_json(tc),
-                        },
-                    }
-                    for tc in msg.tool_calls
-                ]
-            openai_messages.append(entry)
-        elif isinstance(msg, ToolMessage):
-            openai_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": msg.tool_call_id,
-                    "content": msg.content,
-                }
-            )
+    openai_messages = HeadroomChatModel._convert_messages_to_openai(messages)
 
     # Get model context limit
     model_limit = provider.get_context_limit(model)
@@ -1022,34 +948,7 @@ def optimize_messages(
     )
 
     # Convert back
-    output_messages: list[BaseMessage] = []
-    for openai_msg in result.messages:
-        role = openai_msg.get("role", "user")
-        content = openai_msg.get("content", "")
-
-        if role == "system":
-            output_messages.append(SystemMessage(content=content))
-        elif role == "user":
-            output_messages.append(HumanMessage(content=content))
-        elif role == "assistant":
-            tool_calls = []
-            if "tool_calls" in openai_msg:
-                for tc in openai_msg["tool_calls"]:
-                    tool_calls.append(
-                        {
-                            "id": tc["id"],
-                            "name": tc["function"]["name"],
-                            "args": json.loads(tc["function"]["arguments"]),
-                        }
-                    )
-            output_messages.append(AIMessage(content=content, tool_calls=tool_calls))
-        elif role == "tool":
-            output_messages.append(
-                ToolMessage(
-                    content=content,
-                    tool_call_id=openai_msg.get("tool_call_id", ""),
-                )
-            )
+    output_messages = HeadroomChatModel._convert_messages_from_openai(result.messages, messages)
 
     metrics = {
         "tokens_before": result.tokens_before,
