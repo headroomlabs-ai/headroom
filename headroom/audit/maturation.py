@@ -80,7 +80,7 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
         seen_files: set[str] = set()
         a_idx = 0
         try:
-            with path.open(errors="replace") as f:
+            with path.open(encoding="utf-8", errors="replace") as f:
                 for raw in f:
                     try:
                         line = json.loads(raw)
@@ -196,7 +196,7 @@ def simulate_codex_maturation(root: Path) -> MaturationSimReport:
         seen_files: set[str] = set()
         turn = 0
         try:
-            with path.open(errors="replace") as f:
+            with path.open(encoding="utf-8", errors="replace") as f:
                 for raw in f:
                     try:
                         line = json.loads(raw)
