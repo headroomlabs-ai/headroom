@@ -477,23 +477,25 @@ def _get_stats(store: SQLiteMemoryStore) -> dict[str, Any]:
     return stats
 
 
-def _search_content(store: SQLiteMemoryStore, query: str, limit: int = 50) -> list[Memory]:
+def _search_content(store: SQLiteMemoryStore, query: str, mem_filter: MemoryFilter) -> list[Memory]:
     """Search memories by content using LIKE.
 
     This is a helper function that directly queries the database.
     """
     escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    search_pattern = f"%{escaped_query}%"
+    conditions, params = store._build_query_conditions(mem_filter)
+    conditions.append("content LIKE ? ESCAPE '\\'")
+    params.append(f"%{escaped_query}%")
 
     with store._get_conn() as conn:
         cursor = conn.execute(
-            """
+            f"""
             SELECT * FROM memories
-            WHERE content LIKE ? ESCAPE '\\'
+            WHERE {" AND ".join(conditions)}
             ORDER BY created_at DESC
             LIMIT ?
             """,
-            (search_pattern, limit),
+            (*params, mem_filter.limit),
         )
         return [store._row_to_memory(row) for row in cursor]
 
@@ -630,51 +632,19 @@ def list_memories(
     store = get_store(db_path)
 
     try:
+        mem_filter = MemoryFilter(
+            limit=limit,
+            session_id=session_id or None,
+            scope_levels=[ScopeLevel[scope.upper()]] if scope else None,
+            # Content search has always included historical versions.
+            include_superseded=bool(search_query),
+        )
+        if since_duration:
+            mem_filter.created_after = datetime.now(timezone.utc) - parse_duration(since_duration)
+
         if search_query:
-            # Content search is a SQL LIKE that ignores structured filters; apply
-            # --scope/--session/--since to the results so combining them with
-            # --search isn't a silent no-op. Fetch a generous set before
-            # filtering (so the limit isn't consumed by rows we'll drop), then
-            # truncate to the requested limit.
-            has_filters = bool(scope or session_id or since_duration)
-            memories = _search_content(
-                store, search_query, limit=max(limit, 1000) if has_filters else limit
-            )
-            if scope:
-                memories = [m for m in memories if get_scope_label(m) == scope.upper()]
-            if session_id:
-                memories = [m for m in memories if m.session_id == session_id]
-            if since_duration:
-                duration = parse_duration(since_duration)
-                cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - duration
-                memories = [
-                    m
-                    for m in memories
-                    if (m.created_at.replace(tzinfo=None) if m.created_at.tzinfo else m.created_at)
-                    >= cutoff
-                ]
-            memories = memories[:limit]
+            memories = _search_content(store, search_query, mem_filter)
         else:
-            # Build filter
-            filter_kwargs: dict[str, Any] = {
-                "limit": limit,
-                "order_by": "created_at",
-                "order_desc": True,
-            }
-
-            if session_id:
-                filter_kwargs["session_id"] = session_id
-
-            if scope:
-                scope_level = ScopeLevel[scope.upper()]
-                filter_kwargs["scope_levels"] = [scope_level]
-
-            if since_duration:
-                duration = parse_duration(since_duration)
-                cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - duration
-                filter_kwargs["created_after"] = cutoff
-
-            mem_filter = MemoryFilter(**filter_kwargs)
             memories = asyncio.run(store.query(mem_filter))
 
         if not memories:

@@ -303,6 +303,41 @@ class TestMemoryList:
         assert result.exit_code == 0
         assert "TypeScript" in result.output  # USER scope memory content
 
+    def test_search_filters_before_limit(self, runner: CliRunner, temp_db: str) -> None:
+        """Newer matches in another session must not hide an older result."""
+        store = SQLiteMemoryStore(temp_db)
+        newer = datetime(2025, 1, 1)
+        older = datetime(2024, 1, 1)
+        rows = [
+            Memory(content="notes", session_id="other", created_at=newer, valid_from=newer)
+            for _ in range(1000)
+        ]
+        rows.append(
+            Memory(
+                id="target", content="notes", session_id="work", created_at=older, valid_from=older
+            )
+        )
+        asyncio.run(store.save_batch(rows))
+
+        result = runner.invoke(
+            main,
+            [
+                "memory",
+                "list",
+                "--db-path",
+                temp_db,
+                "--search",
+                "notes",
+                "--session",
+                "work",
+                "-n",
+                "1",
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert "target" in result.output
+
     def test_list_empty_db(self, runner: CliRunner, temp_db: str) -> None:
         """List from empty database."""
         # Initialize empty db
