@@ -276,6 +276,27 @@ static LOG_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+/// The first three `LOG_PATTERNS` match a level word anywhere on the line,
+/// which error-handling source code is full of. The rest match the shape of a
+/// log line.
+const LOG_KEYWORD_PATTERNS: usize = 3;
+
+/// Log-line shapes that only matter when deciding between a log and source
+/// code. Mirrors the extra entries in Python's `_LOG_STRUCTURE_PATTERNS`.
+static LOG_STRUCTURE_EXTRA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    vec![
+        // A line that opens with its level: "ERROR: x", "[WARN] x",
+        // "error[E0425]: x", "FAIL src/a.test.ts". Not "ERROR = 40", which is
+        // an assignment.
+        Regex::new(
+            r"(?i)^\[?(ERROR|FAIL|FAILED|FATAL|CRITICAL|WARN|WARNING|INFO|DEBUG|TRACE)(\[\w+\])?(\]|:|[ \t]+[^\s=:])",
+        )
+        .unwrap(),
+        // pytest failure lines, shown beside the test's source
+        Regex::new(r"^[E>] {3,}\S").unwrap(),
+    ]
+});
+
 // ─── HTML patterns ─────────────────────────────────────────────────────
 
 static HTML_DOCTYPE_PATTERN: LazyLock<Regex> =
@@ -391,7 +412,8 @@ fn try_detect_git_status(content: &str) -> Option<DetectionResult> {
 /// 4. HTML (≥ 0.7 confidence required)
 /// 5. Human-readable Git status → `Tabular` (lossless)
 /// 6. Search results (≥ 0.6 confidence required)
-/// 7. Build / log output (≥ 0.5 confidence required)
+/// 7. Build / log output (≥ 0.5 confidence required), unless it is source code
+///    that only mentions errors
 /// 8. Source code (≥ 0.5 confidence required)
 /// 9. Fallback to `PlainText` confidence 0.5
 pub fn detect_content_type(content: &str) -> DetectionResult {
@@ -423,7 +445,7 @@ pub fn detect_content_type(content: &str) -> DetectionResult {
     }
     if let Some(r) = try_detect_log(content) {
         if r.confidence >= 0.5 {
-            return r;
+            return code_behind_log_keywords(content).unwrap_or(r);
         }
     }
     if let Some(r) = try_detect_code(content) {
@@ -643,6 +665,23 @@ fn try_detect_log(content: &str) -> Option<DetectionResult> {
         .cloned()
         .unwrap(),
     ))
+}
+
+/// Source code that only looked like a log because it mentions errors. Mirrors
+/// Python's `_code_behind_log_keywords`: the code verdict wins only when no line
+/// has the shape of a log line, because test failures and tracebacks quote
+/// source code but are still logs.
+fn code_behind_log_keywords(content: &str) -> Option<DetectionResult> {
+    let has_log_structure = content.split('\n').take(200).any(|line| {
+        LOG_PATTERNS[LOG_KEYWORD_PATTERNS..]
+            .iter()
+            .chain(LOG_STRUCTURE_EXTRA_PATTERNS.iter())
+            .any(|pattern| pattern.is_match(line))
+    });
+    if has_log_structure {
+        return None;
+    }
+    try_detect_code(content).filter(|r| r.confidence >= 0.5)
 }
 
 fn try_detect_code(content: &str) -> Option<DetectionResult> {
@@ -880,6 +919,57 @@ PASSED test_two
         let r = detect_content_type(content);
         assert_eq!(r.content_type, ContentType::BuildOutput);
         assert!(r.confidence >= 0.5);
+    }
+
+    #[test]
+    fn error_heavy_source_is_code_not_build_output() {
+        let content = "\
+from json import loads
+import logging
+
+class LoadError(Exception):
+    pass
+
+def load(path):
+    try:
+        return loads(open(path).read())
+    except ValueError as error:
+        logging.error(\"bad settings: %s\", error)
+        raise LoadError(path) from error
+
+def load_or_default(path):
+    try:
+        return load(path)
+    except LoadError as error:
+        logging.warning(\"using defaults: %s\", error)
+        return {}
+";
+        assert!(try_detect_log(content).unwrap().confidence >= 0.5);
+        assert_eq!(
+            detect_content_type(content).content_type,
+            ContentType::SourceCode
+        );
+    }
+
+    #[test]
+    fn logs_that_quote_code_stay_build_output() {
+        let pytest = "    def test_load():
+        from settings import load
+>       assert load(1) == {}
+E       settings.LoadError: error in 1.json
+"
+        .repeat(5);
+        let bare_levels = "ERROR: step failed\nimport batch done\n".repeat(15);
+        let rustc = "error[E0432]: unresolved import `a::b`\nuse a::b;\n    ^^^^\n".repeat(6);
+        for log in [pytest, bare_levels, rustc] {
+            // Only a guard while the code check would also accept the sample.
+            assert!(try_detect_code(&log).unwrap().confidence >= 0.5);
+            assert_eq!(
+                detect_content_type(&log).content_type,
+                ContentType::BuildOutput,
+                "{log}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,16 @@
+{
+  "config": {},
+  "input": "    def test_load_0():\n        from settings import load\n>       assert load(\"0.json\") == {}\nE       settings.LoadError: error in 0.json\n    def test_load_1():\n        from settings import load\n>       assert load(\"1.json\") == {}\nE       settings.LoadError: error in 1.json\n    def test_load_2():\n        from settings import load\n>       assert load(\"2.json\") == {}\nE       settings.LoadError: error in 2.json\n    def test_load_3():\n        from settings import load\n>       assert load(\"3.json\") == {}\nE       settings.LoadError: error in 3.json\n    def test_load_4():\n        from settings import load\n>       assert load(\"4.json\") == {}\nE       settings.LoadError: error in 4.json\n",
+  "input_sha256": "320b73ae8dd3e5dcb355c7afdfffbb07eebd9ca09ce1a0df1845b88be28ca56c",
+  "output": {
+    "confidence": 0.675,
+    "content_type": "build",
+    "metadata": {
+      "error_matches": 5,
+      "pattern_matches": 5,
+      "total_lines": 20
+    }
+  },
+  "recorded_at": "2027-01-01T21:04:11.721325+00:00",
+  "transform": "content_detector"
+}
