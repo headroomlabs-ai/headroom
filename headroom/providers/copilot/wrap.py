@@ -12,6 +12,7 @@ from typing import Any
 
 import click
 
+from headroom.providers.registry import is_direct_backend
 from headroom.proxy.project_context import with_project_prefix
 
 
@@ -68,7 +69,7 @@ def validate_configuration(
         raise click.ClickException(
             "--wire-api is only valid when Copilot is using the openai provider type."
         )
-    if wire_api == "responses" and backend not in (None, "anthropic"):
+    if wire_api == "responses" and not is_direct_backend(backend):
         raise click.ClickException(
             "--wire-api responses is not supported with translated backends; use completions."
         )

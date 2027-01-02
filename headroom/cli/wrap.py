@@ -252,6 +252,7 @@ from headroom.providers.opencode.runtime import (
     opencode_major_version,
     with_opencode_standalone,
 )
+from headroom.providers.registry import is_direct_backend
 from headroom.providers.wrap_registry import WRAP_TARGETS, WrapTarget
 from headroom.providers.wrap_registry import build_launch_env as _build_registry_launch_env
 from headroom.providers.zcode import (
@@ -6027,6 +6028,14 @@ def _detect_running_proxy_backend(port: int) -> str | None:
     return _copilot_detect_running_proxy_backend(port)
 
 
+def _detect_running_proxy_routing(port: int) -> dict[str, Any] | None:
+    """Read the routing config of an already-running proxy from its health endpoint."""
+    config = _proxy_health_config(_query_proxy_health(port))
+    if config is None:
+        config = _query_proxy_config(port)
+    return config
+
+
 # ``_check_proxy`` and ``/health`` reach the proxy on 127.0.0.1, so only a
 # listener that this address reaches counts: bound to 127.0.0.1 or to every
 # IPv4 interface. A listener on another address (``[::1]``, a LAN IP) with the
@@ -6656,6 +6665,8 @@ def _should_use_copilot_oauth(
         return False
 
     effective_backend = backend or os.environ.get("HEADROOM_BACKEND")
+    # An explicit passthrough backend selects BYOK. Do not replace its upstream
+    # with a saved GitHub session unless the caller requested a subscription.
     if effective_backend not in (None, "", "anthropic"):
         return False
 
@@ -8796,14 +8807,31 @@ def copilot(
 
     explicit_subscription = subscription
     effective_backend = backend or os.environ.get("HEADROOM_BACKEND")
+    detected_openai_api_url: str | None = None
+    detected_anthropic_api_url: str | None = None
     if _check_proxy(port):
         running_backend = _detect_running_proxy_backend(port)
+        running_config: dict[str, Any] | None = None
+        if running_backend is None:
+            running_config = _detect_running_proxy_routing(port)
+            config_backend = running_config.get("backend") if running_config is not None else None
+            if isinstance(config_backend, str) and config_backend:
+                running_backend = config_backend
         if effective_backend and running_backend and effective_backend != running_backend:
             raise click.ClickException(
                 f"Proxy already running on port {port} with backend '{running_backend}'. "
                 f"Stop it or rerun with --backend {running_backend}."
             )
         effective_backend = running_backend or effective_backend
+        if running_backend == "passthrough":
+            if running_config is None:
+                running_config = _detect_running_proxy_routing(port) or {}
+            detected_openai = running_config.get("openai_api_url")
+            if isinstance(detected_openai, str) and detected_openai.strip():
+                detected_openai_api_url = detected_openai
+            detected_anthropic = running_config.get("anthropic_api_url")
+            if isinstance(detected_anthropic, str) and detected_anthropic.strip():
+                detected_anthropic_api_url = detected_anthropic
 
     if native:
         subscription = True
@@ -8818,7 +8846,7 @@ def copilot(
 
     effective_provider_type = _resolve_copilot_provider_type(effective_backend, provider_type)
     if subscription:
-        if effective_backend not in (None, "", "anthropic"):
+        if not is_direct_backend(effective_backend):
             raise click.ClickException(
                 "--subscription routes to GitHub Copilot's hosted API and cannot be combined "
                 "with translated backends such as anyllm or litellm-*."
@@ -8994,6 +9022,23 @@ def copilot(
             )
             raise SystemExit(1)
 
+    # Reusing a detected passthrough gateway must preserve its upstream. Passing
+    # default routing to _ensure_proxy would treat the running gateway as an
+    # incompatible proxy and kill it or start a separate default-routed one.
+    if detected_openai_api_url and openai_api_url is None:
+        if not os.environ.get("OPENAI_TARGET_API_URL"):
+            openai_api_url = detected_openai_api_url
+    if detected_anthropic_api_url and anthropic_api_url is None:
+        if not (
+            os.environ.get("ANTHROPIC_TARGET_API_URL")
+            or os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
+        ):
+            anthropic_api_url = detected_anthropic_api_url
+
+    no_proxy_openai_target = openai_api_url or os.environ.get("OPENAI_TARGET_API_URL")
+    if no_proxy and no_proxy_openai_target:
+        _require_no_proxy_openai_upstream(port, no_proxy_openai_target)
+
     if not subscription and not native and not _copilot_model_configured(copilot_args, env):
         # Distinguish between "--model auto" (wrong model for BYOK) and
         # genuinely missing model (no --model flag at all).
@@ -9027,7 +9072,7 @@ def copilot(
         learn=False,
         memory=memory,
         agent_type="copilot",
-        backend=backend,
+        backend=effective_backend,
         anyllm_provider=anyllm_provider,
         region=region,
         openai_api_url=openai_api_url,
@@ -10758,10 +10803,10 @@ def opencode(
                 "the subscription resolves its own upstream."
             )
         effective_backend = backend or os.environ.get("HEADROOM_BACKEND")
-        if effective_backend not in (None, "", "anthropic"):
+        if not is_direct_backend(effective_backend):
             raise click.ClickException(
                 "--copilot-subscription cannot be combined with translated backends "
-                "such as anyllm or litellm-*; use the anthropic backend."
+                "such as anyllm or litellm-*; use anthropic or passthrough."
             )
         if no_proxy:
             raise click.ClickException(
