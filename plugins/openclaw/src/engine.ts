@@ -13,9 +13,11 @@ import { ProxyManager, defaultLogger, type ProxyManagerConfig, type ProxyManager
 import { agentToOpenAIIndexed, normalizeAgentMessages, restoreAgentMessages } from "./convert.js";
 import { DurableAdvancementKeyStore, defaultCommitLogPath } from "./advancement-key-store.js";
 import {
+  buildMemorySystemPromptAddition,
   delegateCompactionToRuntime,
   type OpenClawCompactParams,
   type OpenClawCompactResult,
+  type OpenClawMemoryPromptParams,
 } from "./openclaw-compaction.js";
 
 // Must stay static — OpenClaw prepends it to the cached system prompt.
@@ -190,6 +192,9 @@ export class HeadroomContextEngine {
    */
   async assemble(params: {
     sessionId: string;
+    sessionKey?: string;
+    availableTools?: Set<string>;
+    citationsMode?: OpenClawMemoryPromptParams["citationsMode"];
     messages: any[];
     tokenBudget?: number;
     model?: string;
@@ -205,7 +210,20 @@ export class HeadroomContextEngine {
     const assembly = ++this.assemblyCount;
     this.newestAssemblies.set(params.sessionId, assembly);
     try {
-      return await this.assembleAs(assembly, params);
+      const result = await this.assembleAs(assembly, params);
+      // Memory belongs to the current run, including bypass and proxy fallback paths.
+      const memory = await buildMemorySystemPromptAddition({
+        availableTools: params.availableTools ?? new Set(),
+        citationsMode: params.citationsMode,
+        agentSessionKey: params.sessionKey,
+      }).catch(() => {
+        this.logger.warn("[headroom] Could not build OpenClaw memory prompt");
+        return undefined;
+      });
+      if (memory) {
+        result.systemPromptAddition = [memory, result.systemPromptAddition].filter(Boolean).join("\n\n");
+      }
+      return result;
     } finally {
       if (this.isNewest(params.sessionId, assembly)) this.newestAssemblies.delete(params.sessionId);
     }

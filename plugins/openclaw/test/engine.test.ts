@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocked = vi.hoisted(() => ({
   compress: vi.fn(),
   delegateCompactionToRuntime: vi.fn(),
+  buildMemorySystemPromptAddition: vi.fn(async (): Promise<string | undefined> => undefined),
   start: vi.fn(async () => "http://127.0.0.1:8787"),
   stop: vi.fn(async () => undefined),
   logger: {
@@ -23,6 +24,7 @@ vi.mock("headroom-ai", () => ({
 
 vi.mock("../src/openclaw-compaction.js", () => ({
   delegateCompactionToRuntime: mocked.delegateCompactionToRuntime,
+  buildMemorySystemPromptAddition: mocked.buildMemorySystemPromptAddition,
 }));
 
 vi.mock("../src/proxy-manager.js", () => ({
@@ -37,8 +39,9 @@ import { HeadroomContextEngine, type HeadroomEngineConfig } from "../src/engine.
 import { compress } from "headroom-ai";
 
 afterEach(() => {
-    mocked.compress.mockReset();
-    mocked.delegateCompactionToRuntime.mockReset();
+  mocked.compress.mockReset();
+  mocked.delegateCompactionToRuntime.mockReset();
+  mocked.buildMemorySystemPromptAddition.mockReset();
   mocked.start.mockReset();
   mocked.start.mockResolvedValue("http://127.0.0.1:8787");
   mocked.stop.mockClear();
@@ -603,6 +606,54 @@ describe("HeadroomContextEngine assemble() compression notice", () => {
     (engine as unknown as { proxyUrl: string | null }).proxyUrl = "http://127.0.0.1:8787";
     return engine;
   }
+
+  it("keeps OpenClaw memory guidance even when compression is disabled", async () => {
+    const engine = new HeadroomContextEngine({ enabled: false });
+    const availableTools = new Set(["memory_search"]);
+    mocked.buildMemorySystemPromptAddition.mockResolvedValueOnce("## Memory Recall");
+
+    const result = await engine.assemble({
+      sessionId: "s1",
+      sessionKey: "agent:main:s1",
+      messages,
+      availableTools,
+      citationsMode: "off",
+    });
+
+    expect(mocked.buildMemorySystemPromptAddition).toHaveBeenCalledWith({
+      agentSessionKey: "agent:main:s1",
+      availableTools,
+      citationsMode: "off",
+    });
+    expect(result.systemPromptAddition).toBe("## Memory Recall");
+    expect(result.messages).toEqual(messages);
+  });
+
+  it("prepends current memory guidance to the sticky notice without caching it", async () => {
+    const engine = readyEngine();
+    mocked.compress.mockResolvedValueOnce(mockCompressResult({ tokensSaved: 150 }));
+    mocked.compress.mockResolvedValueOnce(mockCompressResult({ compressed: false }));
+    mocked.buildMemorySystemPromptAddition.mockResolvedValueOnce("## Memory Recall");
+
+    const first = await engine.assemble({ sessionId: "s1", messages });
+    const second = await engine.assemble({ sessionId: "s1", messages });
+
+    expect(first.systemPromptAddition).toBe(`## Memory Recall\n\n${HEADROOM_COMPRESSION_NOTICE}`);
+    expect(second.systemPromptAddition).toBe(HEADROOM_COMPRESSION_NOTICE);
+  });
+
+  it("keeps the assembled result if the host memory builder fails", async () => {
+    const engine = readyEngine();
+    mocked.compress.mockResolvedValueOnce(mockCompressResult({ tokensSaved: 150 }));
+    mocked.buildMemorySystemPromptAddition.mockRejectedValueOnce(new Error("memory unavailable"));
+
+    const result = await engine.assemble({ sessionId: "s1", messages });
+
+    expect(result.systemPromptAddition).toBe(HEADROOM_COMPRESSION_NOTICE);
+    expect(result.messages).toMatchObject(messages);
+    expect(result.estimatedTokens).toBe(850);
+    expect(mocked.logger.warn).toHaveBeenCalledWith("[headroom] Could not build OpenClaw memory prompt");
+  });
 
   it("returns the static notice, with no interpolated count, once tokensSaved crosses the threshold", async () => {
     vi.mocked(compress).mockResolvedValueOnce(mockCompressResult({ tokensSaved: 150 }));
