@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from headroom.config import unwrap_tool_call
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
@@ -131,6 +133,18 @@ class TestOrchestratorUnwrap:
         code = 'const r = await tools.headroom.headroom_retrieve\n({hash: "abc"});'
         assert unwrap_tool_call("execute", code)[0] == "headroom_retrieve"
 
+    @pytest.mark.parametrize("payload_kind", ["json_text", "dict", "raw_js"])
+    def test_pi_codemode_wrapper_resolves_to_retrieve(self, payload_kind):
+        """pi's built-in `codemode` tool runs JS calling MCP tools by name (#3563)."""
+        code = 'const r = await tools.mcp__headroom__headroom_retrieve({hash: "abc"});\ntext(r);'
+        if payload_kind == "json_text":
+            payload = json.dumps({"code": code})
+        elif payload_kind == "dict":
+            payload = {"code": code}
+        else:
+            payload = code
+        assert unwrap_tool_call("codemode", payload)[0] == "headroom_retrieve"
+
     def test_string_values_without_the_name_are_skipped(self):
         args = {"note": "no tool call here", "code": RETRIEVE_CODE_MULTILINE}
         assert unwrap_tool_call("execute", args)[0] == "headroom_retrieve"
@@ -223,6 +237,62 @@ class TestOrchestratorWrapperCcrRetrieveExemption:
         tool_msg = next(m for m in result.messages if m.get("role") == "tool")
         assert tool_msg["content"] == content
         assert "router:excluded:ccr_retrieve" in result.transforms_applied
+
+    @pytest.mark.parametrize("wire", ["openai", "anthropic"])
+    def test_pi_codemode_retrieve_result_not_recompressed(self, wire):
+        """pi's `codemode` wrapper: retrieval result stays verbatim on both wires (#3563)."""
+        content = _big_retrieve_json()
+        router = ContentRouter(ContentRouterConfig(min_section_tokens=10))
+        tokenizer = _get_tokenizer()
+
+        retrieve_code = (
+            'const r = await tools.mcp__headroom__headroom_retrieve({hash: "abc"});\ntext(r);'
+        )
+        if wire == "openai":
+            messages = _orchestrator_messages("codemode", retrieve_code, content)
+        else:
+            messages = [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_code",
+                            "name": "codemode",
+                            "input": {"code": retrieve_code},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_code", "content": content}
+                    ],
+                },
+            ]
+
+        result = router.apply(messages, tokenizer)
+        block = (
+            result.messages[1]["content"]
+            if wire == "openai"
+            else result.messages[1]["content"][0]["content"]
+        )
+        assert block == content
+        assert "router:excluded:ccr_retrieve" in result.transforms_applied
+
+    def test_pi_codemode_without_retrieve_call_still_compressed(self):
+        """Negative control: the wrapper itself is never blanket-exempted."""
+        content = _big_retrieve_json()
+        router = ContentRouter(ContentRouterConfig(min_section_tokens=10))
+        tokenizer = _get_tokenizer()
+
+        code = "const r = await tools.read({path: 'README.md'});\ntext(r);"
+        messages = _orchestrator_messages("codemode", code, content)
+        result = router.apply(messages, tokenizer)
+
+        tool_msg = next(m for m in result.messages if m.get("role") == "tool")
+        assert "router:excluded:ccr_retrieve" not in result.transforms_applied
+        assert tool_msg["content"] != content or result.tokens_after < result.tokens_before
 
     def test_execute_wrapper_multiline_retrieve_result_not_recompressed(self):
         """Codex code-mode shapes can break the call line before the `(`; the
