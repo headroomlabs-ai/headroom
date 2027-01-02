@@ -284,6 +284,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **code:** fix two `CodeAwareCompressor` AST-reassembly bugs: an exported JS/TS function or class (`export function foo() {`) produced a duplicated `export export` keyword and invalid syntax, because line-based node slicing (used to preserve indentation) pulled in the preceding `export` sibling's text on top of the `export_statement` handler's own prefix reconstruction. Separately, in every supported language, a doc comment immediately above a top-level function, class, or type was detached from its declaration during extraction and re-emitted in a cluster at the end of the compressed output instead of staying attached to what it documents.
 - * **proxy:** Buffered upstream responses containing a `server_tool_use` (or any other unrecognized Anthropic content block) no longer turn a fully-generated response into an HTTP 502. `StreamingMixin._response_to_sse` raised `ValueError` on unknown block types after the entire upstream generation had already been buffered, so a slow-but-successful response failed and the client retried the whole multi-minute request. Unknown blocks are now emitted verbatim in `content_block_start` (following the existing redacted_thinking` pattern), so `server_tool_use`, `server_tool_result`, `mcp_tool_use`, and future block types round-trip ([#1806](https://github.com/headroomlabs-ai/headroom/issues/1806)).
 
+## [0.48.0](https://github.com/headroomlabs-ai/headroom/compare/v0.47.0...v0.48.0) (2027-01-02)
+
+
+### Features
+
+* **ccr:** add an opt-in context mode that keeps nothing for retrieval ([#5498](https://github.com/headroomlabs-ai/headroom/issues/5498)) ([e4a0746](https://github.com/headroomlabs-ai/headroom/commit/e4a07469291dca78cd9ab50650b18367e17d6f81))
+* **ccr:** let headroom_retrieve return only the matching lines (opt-in) ([#5525](https://github.com/headroomlabs-ai/headroom/issues/5525)) ([47de06c](https://github.com/headroomlabs-ai/headroom/commit/47de06c77c78b2604b3e9dcd1092381fcffaaeb3))
+* **telemetry:** describe Codex WebSocket and /v1/compress turns ([#5535](https://github.com/headroomlabs-ai/headroom/issues/5535)) ([813044c](https://github.com/headroomlabs-ai/headroom/commit/813044c318880da469186c58139842b7fcb3035a))
+* **transforms:** name long repeated strings once in tool output ([#5538](https://github.com/headroomlabs-ai/headroom/issues/5538)) ([c03416f](https://github.com/headroomlabs-ai/headroom/commit/c03416ff9a43890c33fb2f37a20344c5a59f9a9e))
+
+
+### Bug Fixes
+
+* **anthropic:** add Claude Opus 5.6 and Sonnet 5.6 limits and pricing ([#5400](https://github.com/headroomlabs-ai/headroom/issues/5400)) ([982e245](https://github.com/headroomlabs-ai/headroom/commit/982e245a7806233171be43151579181b417df1c1))
+* **asgi:** forward the request when the body or Headroom Cloud cannot be compressed ([#5151](https://github.com/headroomlabs-ai/headroom/issues/5151)) ([54a0bcd](https://github.com/headroomlabs-ai/headroom/commit/54a0bcd42dd283b882bc7d9d82210f7ce5d5c956))
+* **cache:** attribute prompt-cache misses across the whole cache key ([#5385](https://github.com/headroomlabs-ai/headroom/issues/5385)) ([c47e3d7](https://github.com/headroomlabs-ai/headroom/commit/c47e3d7e634ff12cfefda50259e5e0c7210de679))
+* **cache:** honour a top-level cache_control TTL ([#5391](https://github.com/headroomlabs-ai/headroom/issues/5391)) ([684b1b0](https://github.com/headroomlabs-ai/headroom/commit/684b1b07dc7936237d07e07226f0f0057b6d2600))
+* **ccr:** do not count proactive expansion as a retrieval ([#5533](https://github.com/headroomlabs-ai/headroom/issues/5533)) ([9a6e646](https://github.com/headroomlabs-ai/headroom/commit/9a6e646444586009121fd55a5ed1e26768146f5d))
+* **ccr:** find offloaded strings in request history and rehash only new text ([#5497](https://github.com/headroomlabs-ai/headroom/issues/5497)) ([349ee01](https://github.com/headroomlabs-ai/headroom/commit/349ee01c478b1f13fe09e2061f280db4df74e926))
+* **ccr:** keep the closing bracket off a saved file path ([#5499](https://github.com/headroomlabs-ai/headroom/issues/5499)) ([a372d80](https://github.com/headroomlabs-ai/headroom/commit/a372d808982263956525b5efb3dc0a56aa676548))
+* **codex:** remove init's hooks and feature flag on unwrap codex ([#5339](https://github.com/headroomlabs-ai/headroom/issues/5339)) ([cdf78af](https://github.com/headroomlabs-ai/headroom/commit/cdf78af9030867329b24e4ea1f0ed034e6921a10))
+* **detector:** recognize shell shebangs in short scripts ([#5381](https://github.com/headroomlabs-ai/headroom/issues/5381)) ([2c05446](https://github.com/headroomlabs-ai/headroom/commit/2c0544665c234e70162c8fc83cd445ce30366949))
+* **diff-compressor:** read removed "--" and added "++" lines as changes ([#5433](https://github.com/headroomlabs-ai/headroom/issues/5433)) ([86caa04](https://github.com/headroomlabs-ai/headroom/commit/86caa04405564848d6c416597c5bacec7c4a290a))
+* **install:** keep waiting for a first start that is still downloading models ([#5437](https://github.com/headroomlabs-ai/headroom/issues/5437)) ([791272b](https://github.com/headroomlabs-ai/headroom/commit/791272b5be71d109125122e4cbd76fcad6e37932))
+* **install:** resolve docker via _docker_command in runtime_alive ([#5539](https://github.com/headroomlabs-ai/headroom/issues/5539)) ([2d0fb05](https://github.com/headroomlabs-ai/headroom/commit/2d0fb057b7fdd7367197bf9ee972603c181d06a9))
+* **kompress:** retain bare hex IDs, snake case names and key-value fields ([#5382](https://github.com/headroomlabs-ai/headroom/issues/5382)) ([08176c8](https://github.com/headroomlabs-ai/headroom/commit/08176c8047922b2470fe160ba395155af03303fa))
+* **memory:** make imported memories searchable ([#5438](https://github.com/headroomlabs-ai/headroom/issues/5438)) ([0b10a47](https://github.com/headroomlabs-ai/headroom/commit/0b10a4771c2725d63e749582c1a45fe06b522fb8))
+* **memory:** run memory commands before ~/.headroom exists ([#5439](https://github.com/headroomlabs-ai/headroom/issues/5439)) ([10db4d3](https://github.com/headroomlabs-ai/headroom/commit/10db4d3db93b3d7aac603c0b3b074c51f92312c7))
+* **proxy:** keep replies replayable after a tool round the client never saw ([#5524](https://github.com/headroomlabs-ai/headroom/issues/5524)) ([8f67f37](https://github.com/headroomlabs-ai/headroom/commit/8f67f37b269cb96cd20ed440528491b3a40c0c88))
+* **router:** stop losing savings on agent tool output ([#5547](https://github.com/headroomlabs-ai/headroom/issues/5547)) ([7bb8844](https://github.com/headroomlabs-ai/headroom/commit/7bb8844fe17559ba4e8d9b8d1df385a1f2d6d048))
+
+
+### Code Refactoring
+
+* **config:** make HEADROOM_STATELESS and HEADROOM_BEACON deprecated aliases ([#5432](https://github.com/headroomlabs-ai/headroom/issues/5432)) ([01d1c47](https://github.com/headroomlabs-ai/headroom/commit/01d1c47455a63a04c9198e180cae9a09eb05bf26))
+
 ## [0.47.0](https://github.com/headroomlabs-ai/headroom/compare/v0.46.0...v0.47.0) (2026-12-31)
 
 
