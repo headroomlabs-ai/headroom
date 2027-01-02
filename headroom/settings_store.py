@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,9 @@ class SettingField:
     JSON/API key. ``type`` drives coercion, validation and the UI control.
     ``manifest_managed`` marks a knob baked into the install manifest on
     supervised (docker/service) deploys — ``settings.json`` cannot change it
-    there, so the UI renders it read-only.
+    there, so the UI renders it read-only. ``supervised_unsupported`` marks a
+    knob that supervised (docker/service) deploys must not persist at all, so
+    the UI locks it and the settings endpoints reject non-empty writes.
     """
 
     env: str
@@ -55,6 +58,7 @@ class SettingField:
     help: str = ""
     secret: bool = False
     manifest_managed: bool = False
+    supervised_unsupported: bool = False
     minimum: float | None = None
     maximum: float | None = None
     tier: str = "advanced"  # "basic" | "advanced" - Settings vs Advanced tab placement
@@ -319,11 +323,12 @@ SETTINGS: tuple[SettingField, ...] = (
         "Networking",
         "str",
         default=None,
-        manifest_managed=True,
+        supervised_unsupported=True,
         help=(
             "Serve on a Unix domain socket at this path instead of host/port. "
-            "POSIX only; leave empty to bind host/port. Managed by the install "
-            "manifest on docker/service installs."
+            "POSIX only; unsupported on supervised docker/service installs and "
+            "wrap-owned proxies. Leave empty to bind host/port. Cannot be "
+            "combined with HEADROOM_HOST or HEADROOM_PORT."
         ),
         tier="advanced",
     ),
@@ -1304,6 +1309,29 @@ def stored_values(mask_secrets: bool = True) -> dict[str, Any]:
     return {key: _mask(_BY_KEY[key], value) for key, value in values.items()}
 
 
+def supervised_unsupported_errors(
+    values: Mapping[str, Any], *, reason: str | None = None
+) -> dict[str, str]:
+    """Return field errors for non-empty settings unsupported on supervised installs."""
+    message = (
+        reason
+        if reason is not None
+        else (
+            "Unix domain sockets are unsupported on supervised docker/service installs "
+            "(they bind TCP --host/--port from the install manifest)."
+        )
+    )
+    errors: dict[str, str] = {}
+    for raw_key, value in values.items():
+        field = _BY_KEY.get(raw_key) or _BY_ENV.get(raw_key)
+        if field is None or not field.supervised_unsupported:
+            continue
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        errors[field.key] = message
+    return errors
+
+
 def to_schema(
     *,
     runtime_values: dict[str, Any] | None = None,
@@ -1352,6 +1380,7 @@ def to_schema(
                 "help": field.help,
                 "secret": field.secret,
                 "manifest_managed": field.manifest_managed,
+                "supervised_unsupported": field.supervised_unsupported,
                 "minimum": field.minimum,
                 "maximum": field.maximum,
                 "tier": field.tier,

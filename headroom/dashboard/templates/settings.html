@@ -144,7 +144,17 @@
                                         Managed by the install manifest — change via <code>headroom install</code>.
                                     </p>
                                 </template>
-                                <template x-if="field.env_override && !(field.manifest_managed && manifestManaged)">
+                                <template x-if="field.supervised_unsupported && manifestManaged">
+                                    <p class="text-xs text-amber-500/80 mt-1">
+                                        Unsupported on supervised docker/service installs (they manage TCP host/port via the install manifest).
+                                    </p>
+                                </template>
+                                <template x-if="field.supervised_unsupported && !manifestManaged && wrapOwned">
+                                    <p class="text-xs text-amber-500/80 mt-1">
+                                        Unsupported on wrap-owned proxies (<code>headroom wrap</code> always binds a TCP port).
+                                    </p>
+                                </template>
+                                <template x-if="field.env_override && !((field.manifest_managed && manifestManaged) || (field.supervised_unsupported && (manifestManaged || wrapOwned)))">
                                     <p class="text-xs text-amber-500/80 mt-1">
                                         Overridden by environment variable <code x-text="field.env"></code> -- edits here have no effect until it's unset.
                                     </p>
@@ -187,6 +197,7 @@
                 // in effect until the restart, so the two differ in between.
                 baselines: {},
                 manifestManaged: false,  // true on supervised installs (locks manifest fields)
+                wrapOwned: false,  // true on wrap-owned proxies (locks fixed-transport fields)
                 fieldErrors: {},
                 banner: '',
                 status: '',
@@ -204,6 +215,7 @@
                     // into the install manifest and cannot be changed via the GUI.
                     // Set before the loop: isLocked() reads it.
                     this.manifestManaged = !!schema.supervised;
+                    this.wrapOwned = !!schema.wrap_owned;
                     for (const f of this.fields) {
                         // Locked fields cannot be edited, so they show what the process
                         // actually uses -- an env override or the manifest value -- not
@@ -272,7 +284,7 @@
 
                 fieldsIn(group) { return this.fields.filter(f => f.group === group && f.tier === this.activeTab); },
 
-                isLocked(field) { return (!!field.manifest_managed && this.manifestManaged) || !!field.env_override; },
+                isLocked(field) { return (!!field.manifest_managed && this.manifestManaged) || (!!field.supervised_unsupported && (this.manifestManaged || this.wrapOwned)) || !!field.env_override; },
 
                 isEmptyValue(value) { return value === '' || value === null || value === undefined; },
 

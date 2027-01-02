@@ -1191,6 +1191,8 @@ def _start_proxy(
     # watchdog can observe all activity before deciding to self-terminate.
     proxy_env.pop("HEADROOM_WORKERS", None)
     proxy_env.pop("HEADROOM_PROXY_CONFIG_JSON", None)
+    # wrap launches the proxy on --port and polls it over TCP; setting an empty string keeps settings_store.apply_to_environ in headroom.cli:main from rehydrating a saved uds path into the child.
+    proxy_env["HEADROOM_UDS"] = ""
     proxy_env["PYTHONIOENCODING"] = "utf-8"
     # `python -m headroom.cli` prepends the launch cwd to sys.path, so running
     # `wrap` from a directory that contains a `headroom/` folder (most commonly a

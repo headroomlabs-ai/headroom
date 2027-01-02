@@ -10,7 +10,7 @@ import sys
 import warnings
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import click
 
@@ -26,6 +26,33 @@ from headroom.providers.registry import (
 from headroom.proxy.modes import PROXY_MODE_CACHE, normalize_proxy_mode
 
 from .main import main
+
+if TYPE_CHECKING:
+    from headroom.proxy.models import ProxyConfig
+
+
+def _refuse_tcp_listen_options_with_uds(ctx: click.Context) -> None:
+    """Raise :class:`click.UsageError` when ``--host`` or ``--port`` was set alongside ``--uds``.
+
+    Both count as set when given on the command line or through
+    ``HEADROOM_HOST``/``HEADROOM_PORT``. A socket listener binds no TCP address,
+    so honouring either silently would hide a configuration that expects the
+    proxy on a port, such as a stored ``HEADROOM_UDS`` overriding ``--port``.
+    """
+    explicit = (click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT)
+    conflicting = [
+        f"--{name}" for name in ("host", "port") if ctx.get_parameter_source(name) in explicit
+    ]
+    if conflicting:
+        raise click.UsageError(
+            f"--uds (or HEADROOM_UDS) cannot be combined with {' or '.join(conflicting)} "
+            "(set on the command line or through HEADROOM_HOST/HEADROOM_PORT)"
+        )
+
+
+def default_embedding_socket(config: "ProxyConfig") -> str:
+    """Default embedding sidecar socket path, keyed by ``config.instance_key`` so concurrent proxies never share a sidecar."""
+    return f"/tmp/headroom-embed-{config.instance_key}.sock"
 
 
 def _proxy_requires_onnx_backends() -> bool:
@@ -1342,7 +1369,8 @@ def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str 
     "--embedding-server-socket",
     default=None,
     help="Unix socket path for the embedding server sidecar. "
-    "Default: /tmp/headroom-embed-{port}.sock. "
+    "Default: /tmp/headroom-embed-{port}.sock, with a uds-<hash> key in place of the port "
+    "under --uds. "
     "(env: HEADROOM_EMBEDDING_SERVER_SOCKET)",
 )
 @click.option(
@@ -1483,14 +1511,34 @@ def proxy(
     """
     _reexec_with_malloc_tuning()
 
+    if isinstance(uds, str) and not uds.strip():
+        if ctx.get_parameter_source("uds") == click.core.ParameterSource.COMMANDLINE:
+            raise click.UsageError("--uds requires a non-empty socket path.")
+        # Empty HEADROOM_UDS suppresses settings.json rehydration in wrap children; treat it as unset.
+        uds = None
+
     # Fail before any dependency loading or config work: an unusable --uds is a
     # typo or an unsupported platform, and both are cheaper to report up front.
     if uds:
-        from headroom.proxy.uds import UdsError, require_uds_support
+        from headroom.proxy.uds import UdsError, require_uds_support, validate_uds_path
 
         try:
             require_uds_support()
         except UdsError as exc:
+            raise click.ClickException(str(exc)) from exc
+        _refuse_tcp_listen_options_with_uds(ctx)
+        # Validate read-only now so an unusable path is a one-line error before
+        # the banner without touching disk, and carry the absolute path onward.
+        try:
+            uds = str(validate_uds_path(uds))
+        except UdsError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+        from headroom.proxy.cc_switch_reconciler import refuse_unix_socket_listener
+
+        try:
+            refuse_unix_socket_listener(uds)
+        except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
 
     ensure_proxy_dependencies()
@@ -1961,12 +2009,18 @@ def proxy(
         env_vars_str = (
             ", ".join(provider_config.env_vars) if provider_config.env_vars else "See docs"
         )
+        if config.uds:
+            base_url_step = f"Point a client that speaks HTTP over a Unix socket at {config.uds}"
+        else:
+            base_url_step = (
+                f"Set base URL: ANTHROPIC_BASE_URL={_client_base_url(config.host, config.port)}"
+            )
         backend_section = f"""
 IMPORTANT for {provider_config.display_name} users:
   1. Set credentials: {env_vars_str}
   2. Set a dummy Anthropic key: ANTHROPIC_API_KEY="sk-ant-dummy"
      (Headroom ignores this - it uses your {provider_config.display_name} credentials)
-  3. Set base URL: ANTHROPIC_BASE_URL={_client_base_url(config.host, config.port)}"""
+  3. {base_url_step}"""
         if provider_config.model_format_hint:
             backend_section += f"\n  4. Use model names: {provider_config.model_format_hint}"
         backend_section += "\n"
@@ -2095,7 +2149,7 @@ Memory (Multi-Provider):
 
     # Performance tuning section — only shown when at least one tuning var is active.
     _embed_socket = os.environ.get("HEADROOM_EMBEDDING_SERVER_SOCKET") or (
-        embedding_server and (embedding_server_socket or f"/tmp/headroom-embed-{port}.sock")
+        embedding_server and (embedding_server_socket or default_embedding_socket(config))
     )
     _tuning_lines: list[str] = []
     if _embed_socket:
@@ -2187,7 +2241,7 @@ Press Ctrl+C to stop.
         click.echo(f"\nCannot start proxy: {exc}", err=True)
         raise SystemExit(2) from None
     if embedding_server:
-        _embed_socket = embedding_server_socket or f"/tmp/headroom-embed-{config.port}.sock"
+        _embed_socket = embedding_server_socket or default_embedding_socket(config)
         # Pass socket path to all worker processes via environment variable
         os.environ["HEADROOM_EMBEDDING_SERVER_SOCKET"] = _embed_socket
         click.echo(f"  Embedding server: starting sidecar on {_embed_socket}...")
@@ -2224,6 +2278,8 @@ Press Ctrl+C to stop.
             )
             os.environ.pop("HEADROOM_EMBEDDING_SERVER_SOCKET", None)
 
+    from headroom.proxy.uds import UdsError
+
     try:
         run_kwargs: dict[str, Any] = {}
         if workers != 1:
@@ -2239,6 +2295,10 @@ Press Ctrl+C to stop.
 
             start_tray_for_proxy(host, port)
         run_server(config, **run_kwargs)
+    except UdsError as exc:
+        # The path was validated before the banner; this covers the race window
+        # between validation and bind (for example another proxy starting).
+        raise click.ClickException(str(exc)) from None
     except KeyboardInterrupt:
         click.echo("\nShutting down...")
         raise SystemExit(130) from None

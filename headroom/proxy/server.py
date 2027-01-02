@@ -4244,7 +4244,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     if not config.stateless and not _hr_paths.process_is_stateless():
         _setup_file_logging(
-            config.port,
+            config.instance_key,
             process_id=os.getpid() if config.worker_processes > 1 else None,
         )
 
@@ -4307,8 +4307,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     from headroom.proxy.cc_switch_reconciler import (
         CCSwitchReconciler,
         reconciler_enabled,
+        refuse_unix_socket_listener,
     )
 
+    refuse_unix_socket_listener(config.uds)
     _cc_reconciler: CCSwitchReconciler | None = None
     if reconciler_enabled():
         _cc_proxy_port = config.port if hasattr(config, "port") else 8787
@@ -4332,7 +4334,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # once across all workers instead of N times.
     from headroom import paths as _hr_paths
 
-    _beacon_lock_path = _hr_paths.beacon_lock_path(config.port)
+    _beacon_lock_path = _hr_paths.beacon_lock_path(config.instance_key)
     _beacon_lock_fd: list = [None]  # mutable holder for the lock file descriptor
     _beacon_is_owner: list = [False]
 
@@ -5975,7 +5977,40 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             schema["supervised"] = mode != "foreground"
         except Exception:  # noqa: BLE001 — schema must render even if detection fails
             schema["supervised"] = False
+        from headroom.proxy.orphan_watchdog import orphan_watchdog_enabled
+
+        schema["wrap_owned"] = orphan_watchdog_enabled()
         return JSONResponse(status_code=200, content=schema)
+
+    def _supervised_settings_rejection(values: dict[str, Any]) -> JSONResponse | None:
+        """Reject persisting listener settings unsupported on supervised or wrap-owned proxies."""
+        from headroom.proxy.orphan_watchdog import orphan_watchdog_enabled
+
+        try:
+            from headroom.install import runtime as install_runtime
+
+            _manifest, mode = install_runtime.detect_current_deployment()
+        # Fail open like settings_schema.
+        except Exception:  # noqa: BLE001
+            mode = "foreground"
+        if mode != "foreground":
+            errs = settings_store.supervised_unsupported_errors(values)
+        elif orphan_watchdog_enabled():
+            errs = settings_store.supervised_unsupported_errors(
+                values,
+                reason=(
+                    "Unix domain sockets are unsupported on wrap-owned proxies "
+                    "(headroom wrap always binds a TCP --port)."
+                ),
+            )
+        else:
+            return None
+        if not errs:
+            return None
+        return JSONResponse(
+            status_code=422,
+            content={"error": "invalid settings value(s)", "field_errors": errs},
+        )
 
     @app.get("/settings", dependencies=[Depends(_require_loopback_or_trusted_dashboard_client)])
     async def settings_get(_request: Request):
@@ -6006,6 +6041,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 content={"error": "expected a JSON object with a `values` object"},
             )
         values = body["values"]
+        rejected = _supervised_settings_rejection(values)
+        if rejected is not None:
+            return rejected
         before = settings_store.load()
         try:
             settings_store.save(values)
@@ -6060,6 +6098,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         # `values` is optional — the UI may have already saved via POST /settings.
         # When present, persist it under the same validation contract.
         if isinstance(body, dict) and isinstance(body.get("values"), dict):
+            rejected = _supervised_settings_rejection(body["values"])
+            if rejected is not None:
+                return rejected
             try:
                 settings_store.save(body["values"])
             except settings_store.SettingsValidationError as exc:
@@ -7908,6 +7949,7 @@ def _proxy_config_from_env() -> ProxyConfig:
         rollout=rollout,
         host=_get_env_str("HEADROOM_HOST", "127.0.0.1"),
         port=_get_env_int("HEADROOM_PORT", 8787),
+        uds=os.environ.get("HEADROOM_UDS") or None,
         openai_api_url=os.environ.get("OPENAI_TARGET_API_URL"),
         anthropic_api_url=os.environ.get("ANTHROPIC_TARGET_API_URL"),
         anthropic_buffered_request_timeout_seconds=_get_env_int(
@@ -8116,6 +8158,10 @@ def run_server(
     except ConfigurationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
+    # Refuse cc-switch + --uds before binding the socket or spawning workers, otherwise uvicorn forks workers that each fail in create_app.
+    from headroom.proxy.cc_switch_reconciler import refuse_unix_socket_listener
+
+    refuse_unix_socket_listener(config.uds)
     if workers < 1:
         raise ValueError("workers must be >= 1")
     config.worker_processes = workers
@@ -8134,9 +8180,14 @@ def run_server(
     # Resolve upstream API targets for display in the banner (#583).
     api_targets = resolve_api_targets(config.provider_api_overrides)
 
+    # Validate the socket path read-only before the banner, so a bad path is a
+    # one-line error rather than a traceback under a banner announcing a listener.
     if config.uds:
+        from headroom.proxy.uds import validate_uds_path
+
+        uds_display = validate_uds_path(config.uds)
         # No per-agent recipe on a socket bind; see uds.socket_usage_lines().
-        listen_display = f"unix:{config.uds}"
+        listen_display = f"unix:{uds_display}"
         usage_label = "Client:     "
         usage_display = "must support HTTP over a Unix socket natively"
     else:
@@ -8216,83 +8267,83 @@ def run_server(
     # Everything from here runs under the cleanup below: once the worker
     # secrets file exists, any startup failure (a bad --uds path, for
     # example) must still delete it and restore the hand-off variables.
+    from contextlib import ExitStack
+
     try:
-        if workers > 1:
-            # CompressionCache and PrefixTracker are always per-worker instance vars.
-            # Python CompressionStore defaults to InMemoryBackend (per-process), so
-            # CCR markers written on worker A are invisible to worker B unless a
-            # cross-worker backend is configured via HEADROOM_CCR_BACKEND.
-            # See RUST_DEV.md -> "Multi-worker deployment -- CCR fragmentation".
-            if os.environ.get("HEADROOM_CCR_BACKEND", "").strip():
-                logger.warning(
-                    "Headroom is running with workers=%d. Compression cache, "
-                    "prefix tracker, TOIN state, and CostTracker are all per-process; "
-                    "multi-worker deployments produce avoidable cache busts and an "
-                    "unstable dashboard 'Proxy $ Saved' hero tile (each /stats poll "
-                    "hits a different worker's partial total) when sessions land on "
-                    "different workers. Run --workers 1 or place a sticky-session load "
-                    "balancer in front of multiple --workers 1 processes. "
-                    "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
-                    workers,
-                )
+        with ExitStack() as stack:
+            # Bind and listen before constructing the app or handing off to
+            # uvicorn, so overlapping startups cannot probe ECONNREFUSED and
+            # unlink this listener's socket while it is starting.
+            bind_kwargs: dict[str, Any]
+            if config.uds:
+                from headroom.proxy.uds import prepare_uds_path, serving_uds
+
+                uds_path = prepare_uds_path(config.uds)
+                listener = stack.enter_context(serving_uds(uds_path))
+                bind_kwargs = {"fd": listener.sock.fileno()}
             else:
-                logger.warning(
-                    "Headroom is running with workers=%d. The in-memory CCR store, "
-                    "compression cache (incl. off-path background compression), prefix "
-                    "tracker, TOIN state, and CostTracker are all "
-                    "per-process; multi-worker deployments produce silent CCR retrieval "
-                    "failures, avoidable cache busts, and an unstable dashboard 'Proxy $ Saved' "
-                    "hero tile (each /stats poll hits a different worker's partial total) when "
-                    "sessions land on different workers. Set HEADROOM_CCR_BACKEND=sqlite for a "
-                    "persistent cross-worker CCR store, run --workers 1, or place a "
-                    "sticky-session load balancer in front of multiple --workers 1 processes. "
-                    "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
-                    workers,
-                )
-            worker_config = _proxy_config_payload(config)
-            worker_secrets_path = _write_worker_secrets(worker_config)
-            # A path left by an earlier run in this process names a deleted file.
-            os.environ.pop(_MULTI_WORKER_SECRETS_ENV, None)
-            if worker_secrets_path is not None:
-                os.environ[_MULTI_WORKER_SECRETS_ENV] = str(worker_secrets_path)
-            os.environ[_MULTI_WORKER_CONFIG_ENV] = json.dumps(worker_config)
-            app_target = "headroom.proxy.server:create_app_from_env"
-            uvicorn_kwargs["factory"] = True
-        else:
-            app_target = create_app(config)
+                bind_kwargs = {"host": config.host, "port": config.port}
 
-        # "warning" keeps the default terminal quiet (uvicorn's access log is one line
-        # per request). It was previously hardcoded, which left deployed proxies with
-        # no way to turn request logging on: operators diagnosing a production
-        # incident could not see uvicorn's view of the traffic at all, with no env var
-        # and no CLI flag to change it. Overridable now; the default is unchanged.
-        uvicorn_log_level = _resolve_uvicorn_log_level()
+            if workers > 1:
+                # CompressionCache and PrefixTracker are always per-worker instance vars.
+                # Python CompressionStore defaults to InMemoryBackend (per-process), so
+                # CCR markers written on worker A are invisible to worker B unless a
+                # cross-worker backend is configured via HEADROOM_CCR_BACKEND.
+                # See RUST_DEV.md -> "Multi-worker deployment -- CCR fragmentation".
+                if os.environ.get("HEADROOM_CCR_BACKEND", "").strip():
+                    logger.warning(
+                        "Headroom is running with workers=%d. Compression cache, "
+                        "prefix tracker, TOIN state, and CostTracker are all per-process; "
+                        "multi-worker deployments produce avoidable cache busts and an "
+                        "unstable dashboard 'Proxy $ Saved' hero tile (each /stats poll "
+                        "hits a different worker's partial total) when sessions land on "
+                        "different workers. Run --workers 1 or place a sticky-session load "
+                        "balancer in front of multiple --workers 1 processes. "
+                        "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
+                        workers,
+                    )
+                else:
+                    logger.warning(
+                        "Headroom is running with workers=%d. The in-memory CCR store, "
+                        "compression cache (incl. off-path background compression), prefix "
+                        "tracker, TOIN state, and CostTracker are all "
+                        "per-process; multi-worker deployments produce silent CCR retrieval "
+                        "failures, avoidable cache busts, and an unstable dashboard 'Proxy $ Saved' "
+                        "hero tile (each /stats poll hits a different worker's partial total) when "
+                        "sessions land on different workers. Set HEADROOM_CCR_BACKEND=sqlite for a "
+                        "persistent cross-worker CCR store, run --workers 1, or place a "
+                        "sticky-session load balancer in front of multiple --workers 1 processes. "
+                        "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
+                        workers,
+                    )
+                worker_config = _proxy_config_payload(config)
+                worker_secrets_path = _write_worker_secrets(worker_config)
+                # A path left by an earlier run in this process names a deleted file.
+                os.environ.pop(_MULTI_WORKER_SECRETS_ENV, None)
+                if worker_secrets_path is not None:
+                    os.environ[_MULTI_WORKER_SECRETS_ENV] = str(worker_secrets_path)
+                os.environ[_MULTI_WORKER_CONFIG_ENV] = json.dumps(worker_config)
+                app_target = "headroom.proxy.server:create_app_from_env"
+                uvicorn_kwargs["factory"] = True
+            else:
+                app_target = create_app(config)
 
-        # Bind target: a Unix socket when one is configured, otherwise host:port.
-        # uvicorn treats `uds` and `host`/`port` as alternatives, so they are built
-        # here rather than passed together.
-        bind_kwargs: dict[str, Any]
-        if config.uds:
-            from headroom.proxy.uds import prepare_uds_path
+            # "warning" keeps the default terminal quiet (uvicorn's access log is one line
+            # per request). It was previously hardcoded, which left deployed proxies with
+            # no way to turn request logging on: operators diagnosing a production
+            # incident could not see uvicorn's view of the traffic at all, with no env var
+            # and no CLI flag to change it. Overridable now; the default is unchanged.
+            uvicorn_log_level = _resolve_uvicorn_log_level()
 
-            uds_path = prepare_uds_path(config.uds)
-            bind_kwargs = {"uds": str(uds_path)}
-        else:
-            bind_kwargs = {"host": config.host, "port": config.port}
-
-        _run_uvicorn(
-            app_target,
-            bind_kwargs,
-            workers,
-            limit_concurrency,
-            uvicorn_log_level,
-            uvicorn_kwargs,
-        )
+            _run_uvicorn(
+                app_target,
+                bind_kwargs,
+                workers,
+                limit_concurrency,
+                uvicorn_log_level,
+                uvicorn_kwargs,
+            )
     finally:
-        if uds_path is not None:
-            from headroom.proxy.uds import remove_uds_path
-
-            remove_uds_path(uds_path)
         if worker_secrets_path is not None:
             worker_secrets_path.unlink(missing_ok=True)
         if workers > 1:
@@ -8487,8 +8538,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Headroom Proxy Server")
 
     # Server
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8787)
+    # No argparse defaults for the TCP address, so an explicit value can be told
+    # apart from the default and refused alongside --uds; ProxyConfig owns them.
+    parser.add_argument("--host", default=None, help="Host to bind to (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Port to bind to (default: 8787)")
+    parser.add_argument(
+        "--uds",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Serve on a Unix domain socket at PATH instead of a TCP host and port. "
+            "POSIX only. Cannot be combined with --host/--port or HEADROOM_HOST/HEADROOM_PORT."
+        ),
+    )
     parser.add_argument(
         "--openai-api-url", help=f"Custom OpenAI API URL (default: {DEFAULT_OPENAI_API_URL})"
     )
@@ -8829,10 +8891,33 @@ if __name__ == "__main__":
     from headroom.rollout import resolve_rollout
 
     rollout = resolve_rollout()
+    # `headroom proxy` reads HEADROOM_UDS through Click; read it here too, so the
+    # setting does not silently fall back to TCP when the module is run directly.
+    if args.uds is not None:
+        if not args.uds.strip():
+            parser.error("--uds requires a non-empty socket path.")
+        uds: str | None = args.uds
+    else:
+        env_uds = os.environ.get("HEADROOM_UDS")
+        uds = env_uds if env_uds and env_uds.strip() else None
+    tcp_address_sources = [
+        source
+        for source, given in (
+            ("--host", args.host is not None),
+            ("--port", args.port is not None),
+            ("HEADROOM_HOST", "HEADROOM_HOST" in os.environ),
+            ("HEADROOM_PORT", "HEADROOM_PORT" in os.environ),
+        )
+        if given
+    ]
+    if uds is not None and tcp_address_sources:
+        uds_source = "--uds" if args.uds is not None else "HEADROOM_UDS"
+        parser.error(f"{uds_source} cannot be combined with {', '.join(tcp_address_sources)}")
     config = ProxyConfig(
         rollout=rollout,
-        host=_get_env_str("HEADROOM_HOST", args.host),
-        port=_get_env_int("HEADROOM_PORT", args.port),
+        uds=uds,
+        host=_get_env_str("HEADROOM_HOST", ProxyConfig.host if args.host is None else args.host),
+        port=_get_env_int("HEADROOM_PORT", ProxyConfig.port if args.port is None else args.port),
         openai_api_url=_get_env_str("OPENAI_TARGET_API_URL", args.openai_api_url),
         anthropic_api_url=_get_env_str("ANTHROPIC_TARGET_API_URL", args.anthropic_api_url),
         anthropic_buffered_request_timeout_seconds=_get_env_int(
@@ -8955,4 +9040,14 @@ if __name__ == "__main__":
     from headroom.paths import process_is_stateless
 
     config.stateless = config.stateless or process_is_stateless()
-    run_server(config, workers=workers, limit_concurrency=limit_concurrency)
+    from headroom.proxy.cc_switch_reconciler import refuse_unix_socket_listener
+    from headroom.proxy.uds import UdsError
+
+    try:
+        refuse_unix_socket_listener(config.uds)
+    except ValueError as exc:
+        parser.exit(1, f"error: {exc}\n")
+    try:
+        run_server(config, workers=workers, limit_concurrency=limit_concurrency)
+    except UdsError as exc:
+        parser.exit(1, f"error: {exc}\n")
