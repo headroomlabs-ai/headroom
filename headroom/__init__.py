@@ -65,7 +65,7 @@ Error Handling:
     except HeadroomError as e:
         print(f"Headroom error: {e}")
 
-For more examples, see https://github.com/headroom-sdk/headroom/tree/main/examples
+For more examples, see https://github.com/headroomlabs-ai/headroom/tree/main/examples
 """
 
 from __future__ import annotations
