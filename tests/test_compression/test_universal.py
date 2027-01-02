@@ -397,3 +397,13 @@ class TestSecurityAuditRegressions:
             ).compress(payload, content_type=ContentType.JSON)
             assert "\n" not in res.compressed, f"raw newline leaked (use_kompress={use_kompress})"
             json.loads(res.compressed)  # must not raise
+
+
+def test_simple_compress_never_expands_short_spans():
+    compressor = UniversalCompressor(
+        UniversalCompressorConfig(use_magika=False, use_kompress=False)
+    )
+    for text in ("abc", "hello", "hello world"):
+        assert compressor._simple_compress(text) == text
+    long_text = "x" * 300
+    assert len(compressor._simple_compress(long_text)) < len(long_text)
