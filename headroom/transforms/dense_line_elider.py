@@ -76,6 +76,22 @@ def _is_csv_row(line: str) -> bool:
     return cells >= MIN_CSV_CELLS
 
 
+def _csv_line_indices(lines: list[str]) -> set[int]:
+    """Lines of CSV records, where a quoted field may span physical lines."""
+    kept: set[int] = set()
+    i = 0
+    while i < len(lines):
+        end = i
+        open_quote = lines[i].count('"') & 1
+        while open_quote and end + 1 < len(lines):
+            end += 1
+            open_quote ^= lines[end].count('"') & 1
+        if _is_csv_row("\n".join(lines[i : end + 1])):
+            kept.update(range(i, end + 1))
+        i = end + 1
+    return kept
+
+
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
     width = len(tokens[0])
     last = tokens[-1]
@@ -140,8 +156,6 @@ def is_dense_line(line: str) -> bool:
     stripped = line.strip()
     if stripped[:1] in "{[" and stripped[-1:] in "}]":
         return False
-    if _is_csv_row(stripped):
-        return False
     # A label can precede compact JSON. Eliding that line would silently
     # rewrite its values even when the JSON record guard skipped Kompress.
     from .recursive_json import scan_json_documents
@@ -160,12 +174,16 @@ def elide_dense_lines(text: str) -> tuple[str, int]:
     if len(text) < MIN_LINE_CHARS:
         return text, 0
     lines = text.split("\n")
-    if sum(len(line) for line in lines if is_dense_line(line)) < MIN_DENSE_TOTAL_CHARS:
+    dense = {i for i, line in enumerate(lines) if is_dense_line(line)}
+    if sum(len(lines[i]) for i in dense) < MIN_DENSE_TOTAL_CHARS:
+        return text, 0
+    dense -= _csv_line_indices(lines)
+    if sum(len(lines[i]) for i in dense) < MIN_DENSE_TOTAL_CHARS:
         return text, 0
     out: list[str] = []
     n_elided = 0
-    for line in lines:
-        if is_dense_line(line):
+    for i, line in enumerate(lines):
+        if i in dense:
             omitted = len(line) - HEAD_CHARS - TAIL_CHARS
             out.append(
                 f"{line[:HEAD_CHARS]} ...[{omitted} chars of dense "

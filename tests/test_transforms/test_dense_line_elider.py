@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import random
 
 import pytest
@@ -329,4 +331,17 @@ def test_wide_csv_keeps_embedded_commas_and_doubled_quotes():
 def test_wide_csv_with_multiline_quoted_last_cell_is_kept():
     cells = [f"{j:06d}" for j in range(56)]
     text = "\n".join(",".join(cells) + ',"Check\nsensor"' for _ in range(10))
+    assert elide_dense_lines(text) == (text, 0)
+
+
+def test_wide_csv_with_multiline_quoted_middle_cell_is_kept():
+    rng = random.Random(1)
+    rows = []
+    for _ in range(10):
+        row = [str(rng.randrange(100000, 999999)) for _ in range(57)]
+        row[5], row[28] = "Check\nsensor", "OUT_OF_RANGE"
+        rows.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    text = "Output:\n" + buf.getvalue()
     assert elide_dense_lines(text) == (text, 0)
