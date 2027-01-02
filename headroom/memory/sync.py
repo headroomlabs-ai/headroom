@@ -416,7 +416,9 @@ def main() -> None:
                 get_claude_memory_dir,
             )
 
-            adapter: ClaudeCodeAdapter | Any = ClaudeCodeAdapter(get_claude_memory_dir())
+            adapter: ClaudeCodeAdapter | Any = ClaudeCodeAdapter(
+                get_claude_memory_dir(), project_path=Path.cwd()
+            )
         elif args.agent == "codex":
             from headroom.memory.sync_adapters.codex_agent import CodexAdapter
 

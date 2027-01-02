@@ -12,8 +12,13 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 
-from headroom.memory.sync_adapters.claude_code import encode_claude_project_path
-from headroom.memory.writers.base import AgentWriter, MemoryEntry
+from headroom.memory.sync_adapters.claude_code import (
+    acquire_claude_project,
+    claude_project_conflict,
+    encode_claude_project_path,
+    logger,
+)
+from headroom.memory.writers.base import AgentWriter, ExportResult, MemoryEntry
 
 
 class ClaudeCodeMemoryWriter(AgentWriter):
@@ -30,6 +35,52 @@ class ClaudeCodeMemoryWriter(AgentWriter):
     ) -> None:
         super().__init__(project_path, token_budget)
         self._memory_dir = memory_dir
+
+    def _shared_folder_conflict(self, dry_run: bool) -> str | None:
+        """Why the default project folder may belong to another project (None if safe).
+
+        A real export claims the folder first (see ``acquire_claude_project``);
+        a dry run only checks. An explicit ``memory_dir`` is the caller's
+        choice and is not checked.
+        """
+        if self._memory_dir:
+            return None
+        folder = self.default_path().parent
+        conflict = (
+            claude_project_conflict(self._project_path, folder)
+            if dry_run
+            else acquire_claude_project(self._project_path, folder)
+        )
+        if conflict:
+            logger.warning("Skipping Claude memory export: %s", conflict)
+        return conflict
+
+    def export(
+        self,
+        memories: list[MemoryEntry],
+        output_path: Path | None = None,
+        dry_run: bool = True,
+    ) -> ExportResult:
+        """Export to MEMORY.md, skipping a project folder that is not this project's.
+
+        Ownership is checked before the preview reads the folder's index. The
+        folder is claimed only once ranking, deduplication and the token budget
+        leave something to write: an export that writes nothing must not record
+        ownership of a folder a sibling may still use.
+        """
+        if output_path is not None or not memories:
+            return super().export(memories, output_path=output_path, dry_run=dry_run)
+        # The preview reads the folder's index, which may be another project's (and unreadable
+        # to us): check ownership first, without claiming.
+        if self._shared_folder_conflict(dry_run=True):
+            return ExportResult(dry_run=dry_run)
+        preview = super().export(memories, dry_run=True)
+        if not preview.files_written:
+            preview.dry_run = dry_run
+            return preview
+        if self._shared_folder_conflict(dry_run):
+            return ExportResult(dry_run=dry_run)
+        return super().export(memories, dry_run=dry_run)
 
     def format_memories(self, memories: list[MemoryEntry]) -> str:
         """Format as Claude Code MEMORY.md section."""
@@ -111,11 +162,13 @@ class ClaudeCodeMemoryWriter(AgentWriter):
                 lines.append(f"- {entry.content}")
             lines.append("")
 
-            content = "\n".join(lines)
-            topic_files[filename] = content
+            topic_files[filename] = "\n".join(lines)
 
-            if not dry_run:
-                memory_dir.mkdir(parents=True, exist_ok=True)
+        # Claim the folder only when there is a topic file to write (see export).
+        if not topic_files or self._shared_folder_conflict(dry_run):
+            return {}
+        if not dry_run:
+            memory_dir.mkdir(parents=True, exist_ok=True)
+            for filename, content in topic_files.items():
                 (memory_dir / filename).write_text(content, encoding="utf-8", newline="\n")
-
         return topic_files
