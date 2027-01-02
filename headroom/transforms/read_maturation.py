@@ -61,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -111,6 +112,26 @@ class MaturationResult:
     bytes_saved: int = 0
 
 
+def _iter_tool_results(messages: list[dict[str, Any]]) -> Iterator[tuple[str, str]]:
+    """(tool_call_id, content) for every string tool result, both formats."""
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if msg.get("role") == "tool":
+            if isinstance(content, str):
+                yield str(msg.get("tool_call_id", "")), content
+            continue
+        if isinstance(content, list):
+            for b in content:
+                if (
+                    isinstance(b, dict)
+                    and b.get("type") == "tool_result"
+                    and isinstance(b.get("content"), str)
+                ):
+                    yield str(b.get("tool_use_id", "")), b["content"]
+
+
 class ReadMaturationManager:
     """Per-session Read maturation state machine.
 
@@ -127,6 +148,8 @@ class ReadMaturationManager:
         self.config = config
         self.store = compression_store
         self._matured: dict[str, MaturedRead] = {}
+        # Per-session cache for wire_removals(); not part of the saved state.
+        self._wire_token_deltas: dict[str, int] = {}
 
     def export_state(self) -> dict[str, Any]:
         """Session state as JSON, for ``SessionTrackerStore.save_state``."""
@@ -193,7 +216,56 @@ class ReadMaturationManager:
             result.messages = out
         return result
 
+    def wire_removals(
+        self,
+        original_messages: list[dict[str, Any]],
+        outbound_messages: list[dict[str, Any]],
+        count_text: Callable[[str], int],
+    ) -> tuple[tuple[str, int], ...]:
+        """``(tool_call_id, tokens)`` for every matured Read this request
+        removes on the wire, on the turn it matures or on a replay.
+
+        Accounting only: the request's ``tokens_saved`` already includes
+        these removals. The savings ledger uses the ids to price a Read it
+        credited on an earlier turn as replayed history rather than new
+        input. ``count_text`` should be the tokenizer the caller diffs with;
+        deltas are tokenized once per tool call and cached for the session.
+        """
+        return tuple(
+            (tc_id, self._token_delta(tc_id, content, marker, count_text))
+            for tc_id, content, marker in self._removed_on_wire(
+                original_messages, outbound_messages
+            )
+        )
+
     # ─── Internals ──────────────────────────────────────────────────────
+
+    def _removed_on_wire(
+        self,
+        original_messages: list[dict[str, Any]],
+        outbound_messages: list[dict[str, Any]],
+    ) -> Iterator[tuple[str, str, str]]:
+        """``(tool_call_id, original content, marker)`` for each matured Read
+        the client sent verbatim and the request forwards as its marker."""
+        if not self._matured:
+            return
+        forwarded = dict(_iter_tool_results(outbound_messages))
+        for tc_id, content in _iter_tool_results(original_messages):
+            matured = self._matured.get(tc_id)
+            if matured is None or forwarded.get(tc_id) != matured.marker:
+                continue  # not replaced on the wire this request
+            if content == matured.marker:
+                continue  # the client already held the marker: nothing removed
+            yield tc_id, content, matured.marker
+
+    def _token_delta(
+        self, tc_id: str, content: str, marker: str, count_text: Callable[[str], int]
+    ) -> int:
+        delta = self._wire_token_deltas.get(tc_id)
+        if delta is None:
+            delta = max(0, count_text(content) - count_text(marker))
+            self._wire_token_deltas[tc_id] = delta
+        return delta
 
     def _scan_activity(self, messages: list[dict[str, Any]]) -> _Activity:
         """One pass over assistant messages: read calls, per-file last

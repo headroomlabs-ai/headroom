@@ -83,6 +83,10 @@ _CACHE_TTL_CLEANUP_MARGIN_SECONDS = 60
 # request that resumes an older snapshot keeps it next-newest, so any number
 # of forks off one turn leaves that turn resumable.
 _LINEAGE_HISTORY = 3
+# Parent of a turn that is not its lineage's first, yet continues no turn this
+# process can name (a rewritten-tail match, a resend after a restart). Real
+# turn ids start at 1, so the savings ledger never has a total for it.
+_UNKNOWN_PARENT_TURN = 0
 # Lifetime of the prompt-cache TTLs a ``cache_control`` marker can ask for.
 _TTL_LABEL_SECONDS = {"5m": 300, "1h": 3600}
 
@@ -1539,6 +1543,27 @@ class PrefixCacheTracker:
         # non-kept turns to keep dropped on subsequent warm turns.
         self.reasoning_drop_upto: int = 0
 
+        # For each recent turn resolved by lineage, the turn whose history it
+        # extends (None for a lineage's first turn). See ``savings_turn``.
+        self._turn_parents: dict[int, int | None] = {}
+
+    def savings_turn(self) -> tuple[int, int | None] | None:
+        """``(turn, parent_turn)`` for the current request, if lineage names it.
+
+        Reusing a tracker does not make two requests one conversation: with
+        freezing disabled, over the lineage cap, or without a usable history,
+        unrelated requests share one. Those get ``None``. A request resolved by
+        lineage names its own turn and the turn it continues, so forks of one
+        turn are each measured from that turn, not from each other. The parent
+        is None on a lineage's first turn and ``_UNKNOWN_PARENT_TURN`` when a
+        later turn continues none by name.
+        """
+        resolved = _resolved_turn.get()
+        if resolved is None or resolved[0] is not self or resolved[1] not in self._turn_parents:
+            return None
+        turn = resolved[1]
+        return turn, self._turn_parents[turn]
+
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.
 
@@ -2724,7 +2749,7 @@ class SessionTrackerStore:
 
         def continuation(
             candidates: list[tuple[str, list[Any], int | None]],
-        ) -> tuple[str | None, int | None]:
+        ) -> tuple[str | None, int | None, str | None]:
             for accepted in (
                 (RELATION_EXACT, RELATION_MESSAGE_APPEND),
                 (RELATION_BLOCK_APPEND,),
@@ -2732,15 +2757,19 @@ class SessionTrackerStore:
                 for key, chain, turn in candidates:
                     if self._lineage_affinities.get(key) != cache_affinity:
                         continue
-                    if _classify_history_canonical(snap, chain).kind in accepted:
-                        return key, turn
-            return None, None
+                    kind = _classify_history_canonical(snap, chain).kind
+                    if kind in accepted:
+                        return key, turn, kind
+            return None, None, None
 
         def latest_turn(key: str) -> int | None:
             history = self._lineage_history.get(key)
             return history[0][1] if history else None
 
-        best_key, best_turn = continuation(
+        # ``matched`` is how the request extends the turn it resumes; it stays
+        # None for a new lineage and for the rewritten-tail heuristic, which
+        # keeps a cache boundary but does not establish a conversation.
+        best_key, best_turn, matched = continuation(
             [(key, chain, latest_turn(key)) for key, chain in by_length]
         )
         if best_key is None:
@@ -2749,7 +2778,7 @@ class SessionTrackerStore:
             # this turn extends the snapshot before it. Resume that turn
             # instead of starting a cold lineage that recompresses history the
             # provider already cached.
-            best_key, best_turn = continuation(
+            best_key, best_turn, matched = continuation(
                 sorted(
                     (
                         (key, chain, turn)
@@ -2805,6 +2834,7 @@ class SessionTrackerStore:
                     len(tail_candidates) == 1 or tail_candidates[0][0] != tail_candidates[1][0]
                 ):
                     best_key = tail_candidates[0][1]
+                    matched = RELATION_MESSAGE_APPEND
 
         split_from: tuple[PrefixCacheTracker, int | None] | None = None
         if best_key is None:
@@ -2886,12 +2916,22 @@ class SessionTrackerStore:
         family[best_key] = snap
         self._lineage_affinities[best_key] = cache_affinity
         if isinstance(tracker, PrefixCacheTracker):  # test stubs keep no turns
+            resumed = best_turn if best_turn is not None else latest_turn(best_key)
             if split_from is not None and tracker._turn_number == 0:
                 # Shared, not copied: the predecessor replaces its lists on
                 # update and never mutates them in place.
                 tracker._split_predecessor = split_from[0]._predecessor_state(split_from[1])
-            tracker._resume_turn(best_turn if best_turn is not None else latest_turn(best_key))
+            tracker._resume_turn(resumed)
             turn = next(self._turn_counter)
+            parent: int | None = _UNKNOWN_PARENT_TURN
+            if resumed is None:
+                parent = None  # the lineage's first turn
+            elif matched == RELATION_EXACT:
+                # A resend (a client retry, or an identical standalone
+                # request) continues only what the turn it repeats continued.
+                parent = tracker._turn_parents.get(resumed, _UNKNOWN_PARENT_TURN)
+            elif matched is not None:
+                parent = resumed
             history = self._lineage_history.setdefault(best_key, deque(maxlen=_LINEAGE_HISTORY))
             branch = next((entry for entry in history if entry[1] == best_turn), None)
             if branch is not None and branch is not history[0]:
@@ -2904,6 +2944,8 @@ class SessionTrackerStore:
             live = {t for _, t in history}
             tracker._turn_states = {t: s for t, s in tracker._turn_states.items() if t in live}
             tracker._turn_states[turn] = None
+            tracker._turn_parents = {t: p for t, p in tracker._turn_parents.items() if t in live}
+            tracker._turn_parents[turn] = parent
             tracker._turn_fingerprints = {
                 t: f for t, f in tracker._turn_fingerprints.items() if t in live
             }

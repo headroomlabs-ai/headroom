@@ -34,7 +34,7 @@ from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
 from headroom.proxy.condense_outcomes import get_condense_outcomes
-from headroom.proxy.conversation_savings import get_conversation_savings
+from headroom.proxy.conversation_savings import TurnLineage, get_conversation_savings
 from headroom.proxy.row_write import commit_row, stop_if_withdrawn
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -212,6 +212,10 @@ class RequestOutcome:
     #     path, where the outcome carries a per-turn delta.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
+    # conversation_lineage: the turn this request is and the turn it extends
+    #     (Anthropic), so the novel/replayed split is measured from that parent.
+    #     It does not change the request's token total.
+    conversation_lineage: TurnLineage | None = None
     # conversation_baseline_tokens_saved: the total the conversation's baseline
     #     is left at, when it is not ``conversation_tokens_saved`` (a response
     #     that ends after a newer transcript's: it books against its own total
@@ -381,6 +385,7 @@ class RequestOutcome:
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        conversation_lineage: TurnLineage | None = None,
         conversation_baseline_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
@@ -459,6 +464,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
+            conversation_lineage=conversation_lineage,
             conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
@@ -829,6 +835,25 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         replayed_tokens_saved = max(0, standing - novel_tokens_saved)
     replayed_tokens_saved += parts_replayed
     booked_tokens_saved = novel_tokens_saved + replayed_tokens_saved
+    # Where the request names its parent turn, the split (not the total above)
+    # is measured from that turn instead of the previous request.
+    if (
+        outcome.conversation_key
+        and outcome.conversation_tokens_saved is not None
+        and outcome.conversation_lineage is not None
+    ):
+        from_parent = get_conversation_savings().novel_from_parent(
+            outcome.conversation_key,
+            outcome.conversation_lineage,
+            limit=booked_tokens_saved,
+            otherwise=novel_tokens_saved,
+        )
+        if from_parent is not None:
+            # Only moves tokens within the booked total (``limit`` above): a
+            # Read already credited to a turn this one extends is priced as
+            # replay even when its removal recovers from an offset.
+            novel_tokens_saved = from_parent
+            replayed_tokens_saved = booked_tokens_saved - from_parent
 
     # Outcome stage: hand the meter's reading to any pipeline extension that
     # adapts to it — a ceiling that was hit, an effort setting that did or did
