@@ -3120,7 +3120,7 @@ def test_openai_chat_replayed_assistant_audio_uses_estimated_basis(tmp_path, mon
         assert row["savings_percent_basis"] == "estimated"
 
 
-@pytest.mark.parametrize("failing_call", ["open", "stat"])
+@pytest.mark.parametrize("failing_call", ["open", "stat", "decode", "root"])
 def test_unreadable_sibling_snapshot_defers_save_until_recovery(
     tmp_path, monkeypatch, failing_call
 ):
@@ -3141,7 +3141,15 @@ def test_unreadable_sibling_snapshot_defers_save_until_recovery(
         return wrapper
 
     with monkeypatch.context() as patch:
-        if failing_call == "open":
+        if failing_call in ("decode", "root"):
+
+            def _bad_load(_handle, *args, **kwargs):
+                if failing_call == "decode":
+                    raise json.JSONDecodeError("transient", "", 0)
+                return []
+
+            patch.setattr(json, "load", _bad_load)
+        elif failing_call == "open":
             patch.setattr(builtins, "open", _fails(builtins.open))
         else:
             patch.setattr(type(path), "stat", _fails(type(path).stat))
