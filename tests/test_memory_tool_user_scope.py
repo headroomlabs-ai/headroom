@@ -1,4 +1,4 @@
-"""memory_update / memory_delete only touch the calling user's memories.
+"""memory_list / memory_update / memory_delete only touch the calling user's memories.
 
 With one shared store (``global`` storage), a memory id that belongs to
 another user is treated as not found: it is neither changed nor removed.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import numpy as np
@@ -20,6 +21,8 @@ from headroom.memory.adapters.sqlite_vector import SQLiteVectorIndex, is_sqlite_
 from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
 from headroom.memory.config import MemoryConfig
 from headroom.memory.core import HierarchicalMemory
+from headroom.proxy.memory_handler import MemoryConfig as HandlerConfig
+from headroom.proxy.memory_handler import MemoryHandler
 from headroom.proxy.server import ProxyConfig, create_app
 
 pytestmark = pytest.mark.skipif(not is_sqlite_vec_available(), reason="sqlite-vec unavailable")
@@ -175,3 +178,20 @@ async def test_user_can_still_change_own_memory(
     else:
         assert old is not None
         assert old.superseded_by is not None
+
+
+async def test_list_scopes_to_user_before_limiting(backend: LocalBackend) -> None:
+    handler = MemoryHandler(HandlerConfig(enabled=True))
+    handler._backend = backend
+    handler._initialized = True
+    await backend.save_memory(content="older fact", user_id="alice")
+    newest = await backend.save_memory(content="latest fact", user_id="alice")
+    await backend.save_memory(content="private fact", user_id="bob")
+
+    with patch.object(backend, "search_memories", wraps=backend.search_memories) as search:
+        result = json.loads(await handler._execute_list({"limit": 1}, "alice"))
+        search.assert_not_awaited()
+
+    assert result["status"] == "ok"
+    assert result["count"] == 1
+    assert result["memories"][0]["id"] == newest.id
