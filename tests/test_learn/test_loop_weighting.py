@@ -1148,6 +1148,16 @@ class TestShellCallsNameTheirFiles:
             ],
             [(f"case $1 in tail) tail -n {10 * (n + 1)} 0;; esac", "/repo") for n in range(3)],
             [(f"tail -n {10 * (n + 1)} 0 2>/dev/null", "/repo") for n in range(3)],
+            # Only an ASCII number that fits a descriptor joins its redirection;
+            # a larger one, or other digits, is the file, spaced or not.
+            [
+                (f"tail -n {10 * (n + 1)} 202601020000{' ' * (n % 2)}>/dev/null", "/repo")
+                for n in range(3)
+            ],
+            [
+                (f"tail -n {10 * (n + 1)} \u0661{' ' * (n % 2)}>/dev/null", "/repo")
+                for n in range(3)
+            ],
         ],
         ids=[
             "tail-limit",
@@ -1175,6 +1185,8 @@ class TestShellCallsNameTheirFiles:
             "growing-limit-in-substitution-before-outer-files",
             "growing-limit-in-a-case-arm",
             "growing-limit-with-stderr-redirected",
+            "oversized-number-against-a-redirection-is-a-file",
+            "non-ascii-digit-against-a-redirection-is-a-file",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):

@@ -188,10 +188,10 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
 # redirection does not: it and its target are no operands of the command, but
 # the file an input redirection reads is named all the same (`cat <0`).
 _OPERATOR_RE = re.compile(r"[|&;<>]+|[()]")
-_REDIRECTION_RE = re.compile(r"\d*&?[<>]+[&|]?")
+_REDIRECTION_RE = re.compile(r"[0-9]*&?[<>]+[&|]?")
 # What ends a `case` arm; the next arm's pattern follows.
 _CASE_ARM_ENDS = frozenset({";;", ";&", ";;&"})
-_INPUT_REDIRECTION_RE = re.compile(r"\d*<>?")
+_INPUT_REDIRECTION_RE = re.compile(r"[0-9]*<>?")
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
 # Words of a shell command. Each line break is a word of its own, and so is
@@ -201,12 +201,15 @@ _KEPT = "\x00"
 # quote that is never closed, is a word by itself. A `#` that starts a word
 # starts a comment, one word up to the end of its line. A file descriptor
 # written against its redirection stays with it: `2>/dev/null` redirects
-# stderr, while `2 >/dev/null` reads a file named 2.
+# stderr, while `2 >/dev/null` reads a file named 2. As in bash, only ASCII
+# digits that fit a descriptor are one; a larger number is a word of its own.
 _SHELL_WORD_RE = re.compile(
-    r"""(?<![^\s|&;<>()])#[^\n]*|\n|(?<![^\s|&;<>()])\d+[<>][<>&|]?|[|&;<>]+|[()]"""
+    r"""(?<![^\s|&;<>()])#[^\n]*|\n|(?<![^\s|&;<>()])[0-9]+[<>][<>&|]?|[|&;<>]+|[()]"""
     r"""|(?:[^\s|&;<>()'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
     r"""|[\\`'"]"""
 )
+_DESCRIPTOR_RE = re.compile(r"([0-9]+)([<>].*)")
+_MAX_DESCRIPTOR = 2**31 - 1
 # A line ending in one of these continues on the next (`\` in sh, a backtick in PowerShell).
 _LINE_CONTINUATIONS = frozenset({"\\", "`"})
 _ABSOLUTE_RE = re.compile(r"^(?:[/~]|[A-Za-z]:[\\/]|\\\\)")
@@ -314,7 +317,7 @@ def _canonical_signature(tc: ToolCall) -> str:
     raw = _identity_input(tc).strip()
     if tc.name.lower() in ("bash", "shell"):
         # Newlines stay words, so a read's operands end with its command line.
-        words = _SHELL_WORD_RE.findall(raw)
+        words = _shell_words(raw)
         kept = _named_word_indices(words)
         # Hide names from the limit patterns (`cat -n 0.txt` reads `0.txt`).
         raw = " ".join(_placeholder(i) if i in kept else w for i, w in enumerate(words))
@@ -329,6 +332,19 @@ def _canonical_signature(tc: ToolCall) -> str:
     # whole input — the dominant cost now that the signature is the untruncated one.
     raw = " ".join(raw.split()).lower()
     return f"{tc.name.lower()}::{raw}"
+
+
+def _shell_words(text: str) -> list[str]:
+    """The words of shell ``text`` (see ``_SHELL_WORD_RE``)."""
+    words: list[str] = []
+    for word in _SHELL_WORD_RE.findall(text):
+        descriptor = _DESCRIPTOR_RE.fullmatch(word) if word[:1].isdigit() else None
+        # Bash takes `202601020000>` as the file `202601020000` and `>`.
+        if descriptor and (len(descriptor[1]) > 10 or int(descriptor[1]) > _MAX_DESCRIPTOR):
+            words.extend(descriptor.groups())
+        else:
+            words.append(word)
+    return words
 
 
 def _placeholder(index: int) -> str:
@@ -572,7 +588,7 @@ def _absolute_read_paths(command: str) -> list[str] | None:
     of absolute paths or paths from a drive root; None otherwise."""
     if _SHELL_SYNTAX_RE.search(command):
         return None
-    words = _SHELL_WORD_RE.findall(command)
+    words = _shell_words(command)
     program, operands = _command_operands(words, list(range(len(words))))
     paths = [words[i].strip("'\"") for i in operands]
     if program not in _SIMPLE_READ_PROGRAMS or not paths:
