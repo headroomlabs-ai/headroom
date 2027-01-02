@@ -330,6 +330,56 @@ def test_update_check_cache_not_written_under_stateless(workspace):
     assert not update_check._cache_path().exists()
 
 
+def test_codex_wire_debug_not_written_under_stateless(workspace, tmp_path, monkeypatch, caplog):
+    import logging
+
+    from headroom.proxy.helpers import capture_codex_wire_debug
+
+    explicit_dir = tmp_path / "codex_wire_explicit"
+    monkeypatch.setenv("HEADROOM_CODEX_WIRE_DEBUG", "1")
+    monkeypatch.setenv("HEADROOM_CODEX_WIRE_DEBUG_DIR", str(explicit_dir))
+
+    paths.set_process_stateless(True)
+    with caplog.at_level(logging.INFO, logger="headroom.proxy"):
+        result = capture_codex_wire_debug(
+            "http_inbound_request",
+            request_id="req-stateless",
+            transport="http",
+            direction="client_to_headroom",
+            body={"input": "secret prompt"},
+        )
+    assert result is None
+    assert not explicit_dir.exists()
+    assert not paths.codex_wire_debug_dir().exists()
+    assert not any("codex_wire_debug_frame" in r.getMessage() for r in caplog.records)
+
+    paths.set_process_stateless(False)
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+    assert (
+        capture_codex_wire_debug(
+            "http_inbound_request",
+            request_id="req-stateless-env",
+            transport="http",
+            direction="client_to_headroom",
+            body={"input": "secret prompt"},
+        )
+        is None
+    )
+    assert not explicit_dir.exists()
+
+    monkeypatch.delenv("HEADROOM_STATELESS", raising=False)
+    captured = capture_codex_wire_debug(
+        "http_inbound_request",
+        request_id="req-stateful",
+        transport="http",
+        direction="client_to_headroom",
+        body={"input": "secret prompt"},
+    )
+    assert captured is not None
+    assert captured.exists()
+    assert captured.parent == explicit_dir
+
+
 def test_cli_stateless_flag_exports_env_for_children(monkeypatch):
     """`headroom proxy --stateless` must make HEADROOM_STATELESS visible to child processes."""
     from click.testing import CliRunner
