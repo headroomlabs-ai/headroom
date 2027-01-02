@@ -240,10 +240,11 @@ for (const hash of result.ccrHashes) {
 const search = await client.retrieve('abc123', { query: 'error logs' });
 
 // Handle LLM tool calls in an agent loop
-const toolResult = await client.handleToolCall({
+const { toolResult } = await client.handleToolCall({
   toolCall: assistantMessage.tool_calls[0],
   provider: 'openai',
 });
+messages.push(toolResult); // { role: 'tool', tool_call_id, content }
 ```
 
 ## Metrics & Observability

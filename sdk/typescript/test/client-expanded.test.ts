@@ -294,6 +294,44 @@ describe("HeadroomClient.retrieve()", () => {
   });
 });
 
+describe("HeadroomClient.handleToolCall()", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it.each([
+    {
+      provider: "openai" as const,
+      toolCall: {
+        id: "call_1",
+        type: "function",
+        function: { name: "headroom_retrieve", arguments: '{"hash":"abc123"}' },
+      },
+      toolResult: { role: "tool", tool_call_id: "call_1", content: "{}" },
+    },
+    {
+      provider: "anthropic" as const,
+      toolCall: { id: "toolu_1", type: "tool_use", name: "headroom_retrieve", input: { hash: "abc123" } },
+      toolResult: { type: "tool_result", tool_use_id: "toolu_1", content: "{}" },
+    },
+  ])("returns the $provider tool result as the proxy formatted it", async ({ provider, toolCall, toolResult }) => {
+    mockFetch.mockResolvedValue(
+      jsonResponse({
+        tool_result: toolResult,
+        success: true,
+        data: { hash: "abc123", original_content: "full data here", original_item_count: 20 },
+      }),
+    );
+
+    const client = new HeadroomClient({ baseUrl: "http://test:8787" });
+    const result = await client.handleToolCall({ toolCall, provider });
+
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ tool_call: toolCall, provider });
+    // The caller sends this back to the provider, so its snake_case keys must survive.
+    expect(result.toolResult).toEqual(toolResult);
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual({ hash: "abc123", originalContent: "full data here", originalItemCount: 20 });
+  });
+});
+
 describe("HeadroomClient.clearCache()", () => {
   beforeEach(() => vi.clearAllMocks());
 
