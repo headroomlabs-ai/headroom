@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from headroom.tokenizers import (
@@ -378,6 +380,14 @@ class TestTokenizerRegistry:
         """Test fallback for unknown model."""
         tokenizer = get_tokenizer("unknown-model-xyz")
         assert isinstance(tokenizer, EstimatingTokenCounter)
+
+    def test_unknown_model_fallback_counts_all_text_at_one_ratio(self):
+        """compress() counts tokens before and after with this one counter. If
+        text that parses as JSON gets a different ratio, appending a note to a
+        JSON array counts as fewer tokens than the array alone."""
+        tokenizer = get_tokenizer("unknown-model-xyz")
+        rows = json.dumps([{"id": i, "status": "ok", "region": "eu"} for i in range(200)])
+        assert tokenizer.count_text(rows + " (truncated)") >= tokenizer.count_text(rows)
 
     def test_get_kimi_moonshot_calibrated_estimator(self):
         """Kimi/Moonshot resolves to the calibrated (3.1 chars/tok) estimator

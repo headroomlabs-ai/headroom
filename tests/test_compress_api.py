@@ -92,6 +92,63 @@ class TestCompressFunction:
             transform.startswith("router:smart_crusher") for transform in result.transforms_applied
         )
 
+    @pytest.mark.parametrize(
+        "row",
+        [
+            lambda i: {
+                "id": i,
+                "user": f"user{i}",
+                "status": "error" if i % 7 == 0 else "ok",
+                "latency_ms": 100 + i % 50,
+                "region": ["us", "eu", "ap"][i % 3],
+            },
+            lambda i: {
+                "id": i,
+                "link": f"https://h.example/u/{i}",
+                "src": f"/a/b/c/d/e/f/g/{i}",
+                "dst": f"/h/i/j/k/l/m/n/{i}",
+                "status": "error" if i % 7 == 0 else "ok",
+                "x": f"/p/q/r/{i}",
+            },
+        ],
+        ids=["plain-rows", "url-and-path-rows"],
+    )
+    def test_estimated_model_savings_match_a_fixed_ratio_recount(self, row):
+        """A model with no tokenizer of its own is counted by estimation, before
+        and after. SmartCrusher turns a JSON array into a table that no longer
+        parses as JSON; when the estimator priced JSON at 3.2 chars/token and the
+        table at 4.0, plain rows reported 77% saved where one ratio gives 72%.
+        With URL and path columns it went the other way: the URL overhead ran to
+        the end of each table row and the request reported 8% saved where one
+        ratio gives 42%.
+        """
+        from headroom.tokenizers import EstimatingTokenCounter
+
+        rows = [row(i) for i in range(300)]
+        messages = [
+            {"role": "user", "content": "Which requests failed?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "query", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(rows)},
+        ]
+
+        result = compress(messages, model="unknown-model-xyz")
+
+        assert any(t.startswith("router:smart_crusher") for t in result.transforms_applied)
+        ruler = EstimatingTokenCounter(chars_per_token=4.0)
+        before = ruler.count_messages(messages)
+        after = ruler.count_messages(result.messages)
+        assert result.compression_ratio == pytest.approx((before - after) / before, abs=0.01)
+
     def test_optimize_false_passthrough(self):
         """optimize=False returns messages unchanged."""
         messages = [{"role": "user", "content": "hello world " * 100}]

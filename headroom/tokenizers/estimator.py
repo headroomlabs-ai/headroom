@@ -113,8 +113,9 @@ class EstimatingTokenCounter(BaseTokenizer):
         # tokenize at ~1 token per character, so pricing them at the (Latin)
         # fixed ratio under-counts by 2-4x — the same correction the auto path
         # below applies. The registry builds every provider-calibrated counter
-        # (Anthropic 3.5, Google 4.0, Cohere 4.0, Moonshot 3.1) with a fixed
-        # ratio, so this is the live proxy count path for those providers.
+        # (Anthropic 3.5, Google 4.0, Cohere 4.0, Moonshot 3.1) and its generic
+        # fallback (FallbackTokenCounter) with a fixed ratio, so this is the
+        # live proxy count path for those models.
         if self._fixed_ratio is not None:
             cjk_chars = self._count_cjk_chars(text)
             other_chars = len(text) - cjk_chars
@@ -221,6 +222,28 @@ class EstimatingTokenCounter(BaseTokenizer):
         if self._fixed_ratio:
             return f"EstimatingTokenCounter(chars_per_token={self._fixed_ratio})"
         return "EstimatingTokenCounter(auto)"
+
+
+class FallbackTokenCounter(EstimatingTokenCounter):
+    """Estimator for a model with no tokenizer of its own (unknown model, or a
+    vocab that can't load).
+
+    compress() counts a request before and after with one counter, so the count
+    can't depend on the text's format. Auto mode prices text that parses as JSON
+    at 3.2 chars/token and anything else at 4.0, so a JSON array that compression
+    turns into a table looked like it lost more tokens than it did. Its URL
+    overhead depends on format too: in a comma-separated table a URL match runs
+    to the end of the row. This prices all text at the JSON ratio with no
+    overhead, like the other fixed-ratio counters. Real ratios run from about
+    2.4 chars/token (logs) to 4.3 (code), so 3.2 keeps JSON tool output counted
+    as before and counts prose and code high rather than JSON and logs low.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(chars_per_token=self.CHARS_PER_TOKEN_JSON)
+
+    def __repr__(self) -> str:
+        return "FallbackTokenCounter()"
 
 
 class CharacterCounter(BaseTokenizer):

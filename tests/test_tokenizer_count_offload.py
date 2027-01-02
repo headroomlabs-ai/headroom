@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import threading
 import time
 
@@ -91,7 +92,7 @@ def test_handlers_offload_token_counting_and_batch_apply() -> None:
 
     helper_src = inspect.getsource(_count_offloaded)
     assert "COMPRESSION_TIMEOUT_SECONDS" in helper_src
-    assert "EstimatingTokenCounter" in helper_src, "helper must fail open to estimation"
+    assert "FallbackTokenCounter()" in helper_src, "helper must fail open to estimation"
 
 
 async def test_count_tokens_offloaded_runs_on_worker_thread(monkeypatch) -> None:  # noqa: ANN001
@@ -188,6 +189,10 @@ async def test_count_tokens_offloaded_fails_open_on_executor_quarantine() -> Non
     assert isinstance(tokenizer, EstimatingTokenCounter)
     assert tokens > 0
     assert "qwen2.5-coder" in proxy._token_count_fallback_models
+    # The pipeline counts this request's optimized side with the same
+    # tokenizer, so its ratio must not depend on whether text parses as JSON.
+    rows = json.dumps([{"id": i, "status": "ok", "region": "eu"} for i in range(200)])
+    assert tokenizer.count_text(rows + " (truncated)") >= tokenizer.count_text(rows)
 
 
 async def test_count_tokens_offloaded_returns_count_text_capable_tokenizer() -> None:

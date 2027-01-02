@@ -86,8 +86,8 @@ def test_bare_names_are_unaffected() -> None:
 
 def test_unknown_alias_still_falls_back_to_estimation() -> None:
     """Prefix stripping must not invent a match for a genuinely unknown model."""
-    assert type(get_tokenizer("my-gateway/big-model")).__name__ == "EstimatingTokenCounter"
-    assert type(get_tokenizer("totally-unknown-xyz")).__name__ == "EstimatingTokenCounter"
+    assert type(get_tokenizer("my-gateway/big-model")).__name__ == "FallbackTokenCounter"
+    assert type(get_tokenizer("totally-unknown-xyz")).__name__ == "FallbackTokenCounter"
 
 
 def test_name_candidates_orders_most_specific_first() -> None:

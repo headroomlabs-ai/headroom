@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from ..utils import remember_bounded
 from .base import TokenCounter
-from .estimator import EstimatingTokenCounter
+from .estimator import EstimatingTokenCounter, FallbackTokenCounter
 
 if TYPE_CHECKING:
     pass
@@ -236,7 +236,7 @@ class TokenizerRegistry:
                 logger.warning(
                     f"Failed to create tokenizer for {model}: {e}. Falling back to estimation."
                 )
-                tokenizer = EstimatingTokenCounter()
+                tokenizer = FallbackTokenCounter()
                 if not uses_model_factory:
                     remember_bounded(registry._cache, cache_key, tokenizer, cls._CACHE_MAXSIZE)
                 return tokenizer
@@ -415,7 +415,7 @@ class TokenizerRegistry:
             "mistral-common not installed for Mistral tokenizer. "
             "Install with: pip install mistral-common"
         )
-        return EstimatingTokenCounter()
+        return FallbackTokenCounter()
 
     def _detect_backend(self, model: str) -> str:
         """Detect best backend for model.
@@ -461,11 +461,11 @@ class TokenizerRegistry:
                 load_encoding(encoding or get_encoding_for_model(model))
             except TiktokenLoadError as exc:
                 logger.warning("tiktoken unavailable (%s); using estimation.", exc)
-                return EstimatingTokenCounter()
+                return FallbackTokenCounter()
             return TiktokenCounter(model, encoding=encoding)
         except ImportError:
             logger.warning("tiktoken not installed. Install with: pip install tiktoken")
-            return EstimatingTokenCounter()
+            return FallbackTokenCounter()
 
     def _create_huggingface(self, model: str) -> TokenCounter:
         """Create HuggingFace-based tokenizer."""
@@ -478,10 +478,10 @@ class TokenizerRegistry:
                 "transformers not installed for HuggingFace tokenizer. "
                 "Install with: pip install transformers"
             )
-            return EstimatingTokenCounter()
+            return FallbackTokenCounter()
         except Exception as e:
             logger.warning(f"Failed to load HuggingFace tokenizer for {model}: {e}")
-            return EstimatingTokenCounter()
+            return FallbackTokenCounter()
 
     def _create_anthropic(self, model: str) -> TokenCounter:
         """Create Anthropic (Claude) tokenizer.
@@ -545,7 +545,7 @@ class TokenizerRegistry:
 
     def _create_estimation(self, model: str) -> TokenCounter:
         """Create estimation-based tokenizer."""
-        return EstimatingTokenCounter()
+        return FallbackTokenCounter()
 
 
 # Convenience functions
