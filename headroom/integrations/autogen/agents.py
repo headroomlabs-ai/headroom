@@ -217,6 +217,8 @@ class HeadroomToolWrapper:
             _compressed_func,
             description=tool.description,
             name=tool.name,
+            global_imports=tool._global_imports,
+            strict=tool._strict,
         )
 
     def as_function_tool(self) -> FunctionTool:
