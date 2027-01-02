@@ -82,6 +82,8 @@ class SharedContext:
         ttl: int = 3600,
         max_entries: int = 100,
     ) -> None:
+        if isinstance(max_entries, bool) or max_entries < 1:
+            raise ValueError(f"max_entries must be at least 1, got {max_entries}")
         self._model = model
         self._ttl = ttl
         self._max_entries = max_entries
@@ -224,5 +226,7 @@ class SharedContext:
             return
 
         while len(self._entries) >= self._max_entries:
+            if not self._entries:
+                break
             oldest_key = min(self._entries, key=lambda k: self._entries[k].timestamp)
             del self._entries[oldest_key]

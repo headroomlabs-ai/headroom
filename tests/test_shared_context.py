@@ -131,6 +131,20 @@ class TestEviction:
         assert set(ctx.keys()) == {"a", "b", "c"}
         assert ctx.get("c", full=True) == "data c UPDATED"
 
+    def test_rejects_non_positive_max_entries(self) -> None:
+        import pytest
+
+        for invalid in (0, -1, False):
+            with pytest.raises(ValueError, match="max_entries must be at least 1"):
+                SharedContext(max_entries=invalid)
+
+    def test_evict_if_needed_stops_when_empty(self) -> None:
+        ctx = SharedContext(max_entries=1)
+        ctx._max_entries = 0
+        with ctx._lock:
+            ctx._evict_if_needed()
+        assert ctx.keys() == []
+
 
 class TestClear:
     def test_clear_removes_all(self) -> None:
