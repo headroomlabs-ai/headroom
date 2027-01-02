@@ -124,6 +124,21 @@ class TestHeadroomProxyTrafficLearner:
         assert proxy.traffic_learner is not None
         assert proxy.traffic_learner._min_evidence == 10
 
+    def test_extra_preference_triggers_propagate_to_learner(self):
+        """Custom preference trigger phrases flow from ProxyConfig into TrafficLearner."""
+        config = ProxyConfig(
+            memory_enabled=True,
+            traffic_learning_enabled=True,
+            traffic_learning_extra_preference_triggers=["nie używaj", "zamiast tego"],
+        )
+        proxy = HeadroomProxy(config)
+        assert proxy.traffic_learner is not None
+        patterns = proxy.traffic_learner._extract_preferences(
+            "Nie używaj pipa, używaj uv do instalacji."
+        )
+        assert len(patterns) == 1
+        assert "pipa" in patterns[0].content
+
 
 # =============================================================================
 # CLI Flag Resolution Tests (simulates CLI logic without running Click)

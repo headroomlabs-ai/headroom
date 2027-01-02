@@ -86,6 +86,32 @@ class TestLearnNoLearnConflict:
         cfg = mock_run_server["config"]
         assert cfg.traffic_learning_enabled is False
 
+    def test_preference_triggers_are_repeatable_and_forwarded(
+        self, runner: CliRunner, mock_run_server: dict
+    ) -> None:
+        result = runner.invoke(
+            main,
+            [
+                "proxy",
+                "--learn",
+                "--preference-trigger",
+                "nie używaj",
+                "--preference-trigger",
+                "przestań",
+            ],
+            catch_exceptions=False,
+        )
+        assert result.exit_code == 0, result.output
+        cfg = mock_run_server["config"]
+        assert cfg.traffic_learning_extra_preference_triggers == ["nie używaj", "przestań"]
+
+    def test_preference_triggers_default_empty(
+        self, runner: CliRunner, mock_run_server: dict
+    ) -> None:
+        result = runner.invoke(main, ["proxy"], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        assert mock_run_server["config"].traffic_learning_extra_preference_triggers == []
+
 
 class TestHttpProxyOption:
     """--http-proxy should configure only the provider HTTPX clients."""
