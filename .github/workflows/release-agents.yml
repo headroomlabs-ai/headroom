@@ -1,0 +1,61 @@
+name: Release agent benchmarks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compression:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release-please--branches--main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      HEADROOM_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.95.0
+      - name: Install benchmark dependencies
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --require-hashes --only-binary=:all: -r benchmarks/release-agents-requirements.txt
+          PIP_NO_INDEX=1 maturin develop --locked
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+      - name: Replay reference agents
+        run: python -m benchmarks.release_agents
+      - name: Run live agents
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          status=0
+          if [[ -n "$OPENAI_API_KEY" ]]; then
+            python -m benchmarks.release_agents --model openai/gpt-4o-mini-2024-07-18 || status=1
+          else
+            echo "::warning::OPENAI_API_KEY absent, skipped OpenAI"
+          fi
+          if [[ -n "$ANTHROPIC_API_KEY" ]]; then
+            python -m benchmarks.release_agents --model anthropic/claude-haiku-4-5-20251001 || status=1
+          else
+            echo "::warning::ANTHROPIC_API_KEY absent, skipped Anthropic"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-agent-trajectories
+          path: logs/*.eval
