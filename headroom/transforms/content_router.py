@@ -35,6 +35,7 @@ Pipeline Usage:
 from __future__ import annotations
 
 import asyncio
+import csv
 import getopt
 import hashlib
 import itertools
@@ -105,6 +106,7 @@ from .content_detector import (
     _try_detect_log,
     _try_detect_search,
     _try_detect_structured_config,
+    _try_detect_tabular,
 )
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .cut_json import minify_cut_json, table_cut_json
@@ -2266,6 +2268,179 @@ def _codex_exec_envelope_outputs(text: str) -> list[str] | None:
     return outputs if outputs and len(outputs) == len(envelopes) else None
 
 
+# A line as ``cat -n`` (and Claude Code's Read) prints it: the right-aligned line
+# number, a tab, then the file's line.
+_NUMBERED_LINE_RE = re.compile(r"[ ]*([0-9]{1,12})\t")
+
+# ``cat`` options that number lines (``-n``, ``-b``), alone or in a cluster such
+# as ``-An``, plus their long forms.
+_CAT_NUMBERING_OPTION_RE = re.compile(r"-[AbeEnstTuv]*[nb][AbeEnstTuv]*|--number(?:-nonblank)?")
+
+_AWK_PROGRAMS = frozenset({"awk", "gawk", "mawk", "nawk"})
+
+
+def _split_redirects(stage: str) -> str:
+    """``stage`` with its unquoted ``<`` and ``>`` set apart from adjacent words.
+
+    The shell ends a word at a redirect, so ``cat -n<a.py`` passes ``-n`` to ``cat``,
+    but ``shlex.split`` keeps ``-n<a.py`` as one word. A quoted or escaped one
+    (``cat -n "a<b.py"``) is part of its word and stays.
+    """
+    masked = _mask_quoted(stage)
+    return "".join(f" {char} " if masked[i] in "<>" else char for i, char in enumerate(stage))
+
+
+def _awk_numbers_lines(args: list[str]) -> bool:
+    """True when an ``awk`` program prints the record number and a tab.
+
+    ``awk '{printf "%d\\t%s\\n", NR, $0}'`` or ``awk -v OFS='\\t' '{print NR, $0}'``.
+    ``NR`` must be one of the printed values: a program that only tests it
+    (``-v OFS='\\t' 'NR > 1 {print $1, $2}'``) passes the file's own columns
+    through. A program read from a file (``-f``) cannot be seen.
+    """
+    assignments: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg.startswith("-f") or arg.startswith("--file"):
+            return False
+        if arg in {"-F", "-v"}:
+            if arg == "-v" and i + 1 < len(args):
+                assignments.append(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("-v"):
+            assignments.append(arg[2:])
+        elif not arg.startswith("-"):
+            break
+        i += 1
+    if i >= len(args):
+        return False
+    program = args[i]
+    # Blank out awk string contents so a ``;`` or ``}`` in a string does not end
+    # a statement and an ``NR`` in a string is not the record number.
+    masked = re.sub(r'"(?:[^"\\]|\\.)*"', lambda m: '"' + "_" * (len(m[0]) - 2) + '"', program)
+    tab_ofs = any(re.fullmatch(r"OFS=(?:\\t|\t)", text) for text in assignments) or bool(
+        re.search(r'\bOFS\s*=\s*"(?:\\t|\t)"', program)
+    )
+    for statement in re.finditer(r"\bprint(f?)\b([^;}\n]*)", masked):
+        if not re.search(r"\bF?NR\b", statement[2]):
+            continue
+        printed = program[statement.start(2) : statement.end(2)]
+        if "\\t" in printed or "\t" in printed:
+            return True
+        if not statement[1] and tab_ofs and "," in statement[2]:
+            return True
+    return False
+
+
+def _command_numbers_lines(command: str) -> bool:
+    """True when some stage of ``command`` prints a line-number column.
+
+    That is ``nl``, ``cat`` with a numbering option anywhere in its arguments
+    (``cat a.py -n``, ``cat -n<a.py``), or an ``awk`` stage that prints ``NR`` and
+    a tab. Commands are parsed the way :func:`_is_read_command` parses
+    them: chains, pipeline stages, wrappers (``sudo``, ``command``, ``xargs``) and
+    ``bash -lc`` scripts, including the argv form Codex flattens to
+    ``bash -lc cat -n a.py``. Without such a command, a leading number column
+    belongs to the file itself (``cat ids.tsv``).
+    """
+    if not command or not isinstance(command, str):
+        return False
+    for chained in _command_segments(_strip_cd_prefix(command)):
+        masked = _mask_quoted(chained)
+        bounds = [-1, *(m.start() for m in re.finditer(r"\|", masked)), len(chained)]
+        for begin, end in zip(bounds, bounds[1:], strict=False):
+            stage = _join_shell_line_continuations(chained[begin + 1 : end].lstrip("&")).strip()
+            stage = _split_redirects(stage)
+            prog, args = _bash_program(stage, preserve_quoted_args=True)
+            if not prog:
+                prog, args = _bash_program(stage)
+            if prog == "nl":
+                return True
+            if prog == "cat":
+                options = args[: args.index("--")] if "--" in args else args
+                if any(_CAT_NUMBERING_OPTION_RE.fullmatch(arg) for arg in options):
+                    return True
+            if prog in _AWK_PROGRAMS and _awk_numbers_lines(args):
+                return True
+            if prog in {"sh", "bash", "zsh", "dash"}:
+                for j, arg in enumerate(args[:-1]):
+                    if arg in {"-c", "-lc", "-lic", "-ic"}:
+                        script, argv = args[j + 1], " ".join(args[j + 1 :])
+                        if _command_numbers_lines(script) or _command_numbers_lines(argv):
+                            return True
+                        break
+    return False
+
+
+def _numbered_read_files(text: str) -> list[str] | None:
+    """The files of a ``cat -n`` style read without their line-number column.
+
+    Every non-blank line must start with a number and a tab, the numbers counting
+    up by one (a read may start mid-file). A restart at 1 begins the next file of
+    a batched read (``cat -n a.py; cat -n b.py``). Blank lines (``cat -b``) are
+    kept. ``None`` when the text is not numbered that way.
+    """
+    files: list[list[str]] = []
+    expected: int | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            if files:
+                files[-1].append("")
+            continue
+        match = _NUMBERED_LINE_RE.match(line)
+        if match is None:
+            return None
+        number = int(match[1])
+        if expected is None or (number != expected and number == 1):
+            files.append([])
+        elif number != expected:
+            return None
+        expected = number + 1
+        files[-1].append(line[match.end() :])
+    return ["\n".join(lines) for lines in files] if files else None
+
+
+def _numbered_file_is_data(text: str) -> bool:
+    """True when one file of a line-numbered read is releasable data throughout."""
+    try:
+        detection = _detect_content(text)
+    except Exception:
+        return False
+    if detection.metadata.get("format") == "fixed_width":
+        return False
+    if detection.content_type not in _RELEASABLE_READ_TYPES:
+        return False
+    if detection.content_type is not ContentType.TABULAR:
+        return True
+    # The tabular detector samples only the first rows and tolerates a few odd
+    # ones, so code after a table (``cat -n a.csv b.py`` numbers both files as
+    # one, with no restart to split on) would pass. Every row must fit the table.
+    table = _try_detect_tabular(text)
+    if table is None:
+        return False
+    delimiter = table.metadata.get("delimiter")
+    if delimiter is None:
+        return table.metadata.get("format") == "markdown"
+    # Count fields the way the tabular parser reads them: a quoted delimiter
+    # (``25,"Annapolis, MD",open``) is part of its field. The detector's column
+    # count comes from raw delimiter counts, so the header's parsed width is the
+    # one every row must match.
+    try:
+        widths = [
+            len(next(csv.reader([row], delimiter=delimiter)))
+            for row in text.split("\n")
+            if row.strip()
+        ]
+    except csv.Error:
+        return False
+    return bool(widths) and widths[0] > 1 and all(width == widths[0] for width in widths)
+
+
 def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """Finalize read-protection by CONTENT — protect by default, release only DATA.
 
@@ -2293,6 +2468,12 @@ def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     outputs = _codex_exec_envelope_outputs(text)
     if outputs is not None:
         return any(_read_output_should_be_protected(output, command=command) for output in outputs)
+    # `cat -n file.py` puts a number and a tab before every line, which the
+    # detector reads as a TSV column (#5245). Judge each file, not the column,
+    # and release the read only when every file in it is data.
+    files = _numbered_read_files(text) if _command_numbers_lines(command) else None
+    if files is not None:
+        return not all(_numbered_file_is_data(file) for file in files)
     try:
         detection = _detect_content(text)
     except Exception:
