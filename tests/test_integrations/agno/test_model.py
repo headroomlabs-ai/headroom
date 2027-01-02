@@ -7,6 +7,7 @@ Tests cover:
 4. optimize_messages() - Standalone optimization function
 """
 
+import asyncio
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -42,6 +43,39 @@ def _response_usage(input_tokens: int, output_tokens: int, total_tokens: int):
         output_tokens=output_tokens,
         total_tokens=total_tokens,
     )
+
+
+def _scripted_agno_model():
+    """Build a real Agno model that calls get_weather once, then answers."""
+    from agno.models.base import Model
+    from agno.models.response import ModelResponse
+
+    class ScriptedModel(Model):
+        def invoke(self, messages, **kwargs):
+            if messages[-1].role == "tool":
+                return ModelResponse(role="assistant", content="It is sunny.")
+            function = {"name": "get_weather", "arguments": '{"city": "Madrid"}'}
+            return ModelResponse(
+                role="assistant",
+                tool_calls=[{"id": "call_1", "type": "function", "function": function}],
+            )
+
+        async def ainvoke(self, messages, **kwargs):
+            return self.invoke(messages)
+
+        def invoke_stream(self, messages, **kwargs):
+            yield self.invoke(messages)
+
+        async def ainvoke_stream(self, messages, **kwargs):
+            yield self.invoke(messages)
+
+        def _parse_provider_response(self, response, **kwargs):
+            return response
+
+        def _parse_provider_response_delta(self, response):
+            return response
+
+    return ScriptedModel(id="gpt-4o")
 
 
 @pytest.fixture
@@ -996,6 +1030,56 @@ class TestRealAgnoIntegration:
         params = list(sig.parameters.keys())
 
         assert "messages" in params
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
+    def test_agent_run_keeps_assistant_and_tool_messages(self, stream, is_async):
+        """The run output must hold the same messages as with the unwrapped model."""
+        from agno.agent import Agent
+
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        def get_weather(city: str) -> str:
+            """Get the weather for a city."""
+            return f"{city}: sunny"
+
+        def run_messages(model):
+            agent = Agent(model=model, tools=[get_weather], telemetry=False)
+            kwargs = {"stream": True, "yield_run_output": True} if stream else {}
+
+            async def arun():
+                if stream:
+                    return [event async for event in agent.arun("Weather?", **kwargs)][-1]
+                return await agent.arun("Weather?")
+
+            if is_async:
+                output = asyncio.run(arun())
+            elif stream:
+                output = list(agent.run("Weather?", **kwargs))[-1]
+            else:
+                output = agent.run("Weather?")
+            return [(m.role, m.content) for m in output.messages]
+
+        expected = [
+            ("user", "Weather?"),
+            ("assistant", None),
+            ("tool", "Madrid: sunny"),
+            ("assistant", "It is sunny."),
+        ]
+        assert run_messages(_scripted_agno_model()) == expected
+        assert run_messages(HeadroomAgnoModel(wrapped_model=_scripted_agno_model())) == expected
+
+    def test_response_does_not_modify_dict_messages(self):
+        """A caller's list of dicts is converted into a new list, not in place."""
+        from headroom.integrations.agno import HeadroomAgnoModel
+
+        messages = [{"role": "user", "content": "Weather?"}, {"role": "tool", "content": "sunny"}]
+        before = [msg.copy() for msg in messages]
+
+        response = HeadroomAgnoModel(wrapped_model=_scripted_agno_model()).response(messages)
+
+        assert response.content == "It is sunny."
+        assert messages == before
 
     def test_optimization_tracked_across_calls(self):
         """Test that optimization metrics are tracked properly."""

@@ -355,8 +355,13 @@ class HeadroomAgnoModel(Model):  # type: ignore[misc]
             messages: List of messages (may be dicts or Message objects)
 
         Returns:
-            List of Agno Message objects
+            List of Agno Message objects. A list that holds no dicts is returned
+            as-is: Agno appends the assistant and tool messages to the list it
+            passes in, and reads them back from there.
         """
+        if isinstance(messages, list) and not any(isinstance(msg, dict) for msg in messages):
+            return messages
+
         from agno.models.message import Message as AgnoMessage
 
         result = []
