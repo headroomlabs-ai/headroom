@@ -1650,6 +1650,7 @@
                         <div class="text-sm font-medium text-gray-300">Historical Proxy Compression</div>
                         <div class="text-xs text-gray-500">
                             Durable local savings history from <span class="font-mono">/stats-history</span>
+                            · Rollups in UTC, checkpoints in local time
                         </div>
                     </div>
                     <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -2440,6 +2441,7 @@
                 formatDate(ts) {
                     if (!ts) return '-';
                     return new Date(ts).toLocaleDateString(undefined, {
+                        timeZone: 'UTC',
                         month: 'short',
                         day: 'numeric',
                     });
@@ -2457,6 +2459,7 @@
                 formatMonth(ts) {
                     if (!ts) return '-';
                     return new Date(ts).toLocaleDateString(undefined, {
+                        timeZone: 'UTC',
                         month: 'short',
                         year: 'numeric',
                     });
