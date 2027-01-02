@@ -243,6 +243,7 @@ def main() -> None:
     update_openclaw_package_json(args.root / "plugins" / "openclaw" / "package.json", version)
     update_opencode_package_json(args.root / "plugins" / "opencode" / "package.json", version)
     update_package_json(args.root / "sdk" / "typescript" / "package.json", version)
+    update_package_json(args.root / "crates" / "headroom-node" / "package.json", version)
     update_plugin_versions(args.root, version)
     update_server_json(args.root / "server.json", version)
     write_release_metadata(args.root, version)

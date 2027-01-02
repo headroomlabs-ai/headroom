@@ -33,6 +33,7 @@
     "vercel-ai-sdk",
     "openai-sdk",
     "anthropic-sdk",
+    "node-native",
     "langchain",
     "agno",
     "strands",

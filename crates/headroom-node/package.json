@@ -1,0 +1,28 @@
+{
+  "name": "headroom-ai-native",
+  "version": "0.46.0",
+  "private": true,
+  "description": "Headroom's Rust compressors as a Node.js addon. Compresses LLM requests in-process: no Python, no proxy, no network.",
+  "homepage": "https://docs.headroomlabs.ai/docs/node-native",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/headroomlabs-ai/headroom.git",
+    "directory": "crates/headroom-node"
+  },
+  "license": "Apache-2.0",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "platform.js",
+    "prebuilds"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js"
+  }
+}

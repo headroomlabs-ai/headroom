@@ -42,6 +42,9 @@ def main() -> None:
         "plugins/openclaw/package.json": _read_json_version(ROOT / "plugins/openclaw/package.json"),
         "plugins/opencode/package.json": _read_json_version(ROOT / "plugins/opencode/package.json"),
         "sdk/typescript/package.json": _read_json_version(ROOT / "sdk/typescript/package.json"),
+        "crates/headroom-node/package.json": _read_json_version(
+            ROOT / "crates/headroom-node/package.json"
+        ),
         "plugins/headroom-agent-hooks/.claude-plugin/plugin.json": _read_json_version(
             ROOT / "plugins/headroom-agent-hooks/.claude-plugin/plugin.json"
         ),

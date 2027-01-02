@@ -428,6 +428,9 @@ pub enum ExclusionReason {
     /// Block type is on the cache-hot list (e.g. `tool_use`,
     /// `thinking`, `redacted_thinking`).
     HotZoneBlockType,
+    /// Block is the answer to a `headroom_retrieve` call: the original
+    /// the model asked for, which must reach it byte-for-byte.
+    RetrievalOutput,
 }
 
 /// Aggregated per-request manifest. Always populated, regardless of
@@ -1112,9 +1115,24 @@ fn compress_anthropic_live_zone_since(
     // or test command (see `terminal_command`). Everything else, including
     // file reads and blocks with no matching call, keeps its bytes.
     let cleanable = cleanable_tool_use_ids(messages);
+    let retrieval_ids = retrieval_tool_use_ids(messages);
 
     for slot in plan {
         let outcome = match slot.kind {
+            SlotKind::Compressible {
+                block_type,
+                tool_use_id: Some(id),
+                ..
+            } if block_type == "tool_result" && retrieval_ids.contains(id.as_str()) => {
+                BlockOutcome {
+                    message_index: target_idx,
+                    block_index: Some(slot.block_index),
+                    block_type,
+                    action: BlockAction::Excluded {
+                        reason: ExclusionReason::RetrievalOutput,
+                    },
+                }
+            }
             SlotKind::HotZone(block_type) => BlockOutcome {
                 message_index: target_idx,
                 block_index: Some(slot.block_index),
@@ -1398,6 +1416,30 @@ fn compress_one_block(
             action: BlockAction::CompressorError { strategy, error },
         },
     }
+}
+
+/// True for the CCR retrieval tool, bare or behind an MCP server prefix
+/// (`mcp__headroom__headroom_retrieve`).
+fn is_retrieval_tool(name: &str) -> bool {
+    name == "headroom_retrieve" || name.ends_with("__headroom_retrieve")
+}
+
+/// Ids of the `headroom_retrieve` calls in an Anthropic `messages` array.
+/// Compressing their results would replace the original the model asked for
+/// with the marker it just resolved.
+fn retrieval_tool_use_ids(messages: &[Value]) -> HashSet<&str> {
+    messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter(|b| {
+            b.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_retrieval_tool)
+        })
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .collect()
 }
 
 /// Walk `messages` from the back, returning the index of the latest
@@ -3141,7 +3183,7 @@ pub fn compress_openai_responses_live_zone(
             continue;
         }
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if name == "headroom_retrieve" || name.ends_with("__headroom_retrieve") {
+        if is_retrieval_tool(name) {
             if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
                 headroom_retrieve_call_ids.insert(call_id);
             }

@@ -7,12 +7,13 @@ MATURIN ?= maturin
 PYTHON ?= python3
 FIXTURES ?= tests/parity/fixtures
 
-.PHONY: help test test-parity bench build-proxy build-wheel fmt fmt-check lint clippy clean ci-precheck ci-precheck-rust ci-precheck-python ci-precheck-commitlint install-git-hooks verify-rust-core
+.PHONY: help test test-node test-parity bench build-proxy build-wheel fmt fmt-check lint clippy clean ci-precheck ci-precheck-rust ci-precheck-python ci-precheck-commitlint install-git-hooks verify-rust-core
 
 help:
 	@echo "Headroom Rust targets:"
 	@echo "  make test               - cargo test --workspace"
 	@echo "  make test-parity        - parity-run against recorded fixtures"
+	@echo "  make test-node          - build the Node.js addon and run its tests"
 	@echo "  make bench              - cargo bench --workspace"
 	@echo "  make build-proxy        - release build + strip headroom-proxy, print size"
 	@echo "  make build-wheel        - release wheel for headroom-py"
@@ -43,6 +44,11 @@ test:
 # bare checkout and takes the Python toolchain off the CI parity job.
 test-parity:
 	$(CARGO) run -p headroom-parity -- run --fixtures $(FIXTURES)
+
+# The addon links against symbols only a running `node` provides, so its tests
+# are JavaScript and live outside `cargo test`.
+test-node:
+	cd crates/headroom-node && npm run build -- --profile ci && npm test
 
 bench:
 	$(CARGO) bench --workspace

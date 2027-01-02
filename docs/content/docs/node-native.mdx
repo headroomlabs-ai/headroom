@@ -1,0 +1,99 @@
+---
+title: Node.js Native Addon
+description: Compress LLM requests inside a Node.js process with Headroom's Rust core. No Python, no proxy, no network.
+---
+
+`headroom-ai-native` runs Headroom's Rust compressors inside your Node.js process. There is no Python to install, no proxy to start and no request to `localhost`: you pass it the request you are about to send, and send what it returns.
+
+<Callout type="warn" title="Not on npm yet">
+The package is built from a checkout for now, which needs a [Rust toolchain](https://rustup.rs) and Node.js 18+:
+
+```bash
+git clone https://github.com/headroomlabs-ai/headroom.git
+cd headroom/crates/headroom-node
+npm run build
+npm install --prefix /path/to/your/app "$PWD"
+```
+</Callout>
+
+## Which one do I want?
+
+| | `headroom-ai` | `headroom-ai-native` |
+| --- | --- | --- |
+| Runs | In the Headroom proxy, over HTTP | In your Node.js process |
+| Needs Python | Yes, for the proxy | No |
+| JSON, logs, search results, diffs, source code | Yes | Yes |
+| Prose (the Kompress model) and images | Yes | No, left unchanged |
+| Provider adapters, memory, dashboard, savings stats | Yes | No |
+
+## Compress a request
+
+Give `compress()` the request body and say which API it is for:
+
+```js
+import Anthropic from '@anthropic-ai/sdk';
+import { compress } from 'headroom-ai-native';
+
+const client = new Anthropic();
+const request = { model: 'claude-sonnet-5-6', max_tokens: 1024, messages };
+
+const { body, tokensSaved } = await compress(request, { format: 'anthropic' });
+const response = await client.messages.create(body);
+```
+
+| `format` | Endpoint | What may change |
+| --- | --- | --- |
+| `anthropic` | `/v1/messages` | The latest user message: tool results and text |
+| `openai-chat` | `/v1/chat/completions` | The latest tool message and the latest user message |
+| `openai-responses` | `/v1/responses` | Function, shell and patch outputs |
+
+Everything else is left alone, which keeps the provider's prompt cache valid. For Anthropic, messages up to the last `cache_control` marker are never touched either.
+
+`compress()` works on the libuv thread pool, so it does not block the event loop. `compressSync()` does the same on the calling thread.
+
+The body comes back in the type you passed: an object, a JSON string or a `Uint8Array`. If you already have the serialized request, pass that, because then every byte outside the rewritten blocks is kept as it was. Your own object is never modified.
+
+The result also has `modified`, `transformsApplied`, and `blocks`, which says what happened to each block and why. A body that cannot be processed is returned unchanged with a `reason`. Only invalid arguments throw.
+
+## Compress one tool output
+
+```js
+import { compressText } from 'headroom-ai-native';
+
+const { text, modified, strategy } = await compressText(buildLog);
+```
+
+## Get the original back
+
+Some compressors drop content, for example the repetitive lines of a log. Pass a `CcrStore` to keep the originals. Each lossy rewrite then ends in a marker such as `<<ccr:8ab4182e78b54c20d645ef29>>`:
+
+```js
+import { CcrStore, compress } from 'headroom-ai-native';
+
+const ccrStore = new CcrStore({ path: './headroom-ccr.db' });
+const { body } = await compress(request, { format: 'anthropic', ccrStore });
+```
+
+Give the model a tool named `headroom_retrieve` so it can ask for one, and answer it from the store:
+
+```js
+const retrieveTool = {
+  name: 'headroom_retrieve',
+  description: 'Get the full original of content that was compressed to a <<ccr:HASH>> marker.',
+  input_schema: {
+    type: 'object',
+    properties: { hash: { type: 'string', description: 'The HASH in the marker' } },
+    required: ['hash'],
+  },
+};
+
+const original = ccrStore.get(toolUse.input.hash) ?? 'That original has expired.';
+```
+
+Keep that tool name: results of `headroom_retrieve` are recognized and not compressed again.
+
+Without `path` the store is in memory and holds 1000 originals. Originals are forgotten after 30 minutes without use; change that with `ttlSeconds`.
+
+<Callout type="warn" title="Anthropic requests only">
+`ccrStore` works with the `anthropic` format and `compressText()`. The OpenAI formats throw if you pass one, and what a lossy compressor drops from them cannot be recovered.
+</Callout>
