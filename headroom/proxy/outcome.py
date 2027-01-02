@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -38,6 +39,7 @@ from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.row_write import commit_row, stop_if_withdrawn
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
+    TOOL_SCHEMA_SAVINGS_TAGS,
     headline_tokens_saved,
     tool_schema_saved_from_tags,
 )
@@ -261,6 +263,12 @@ class RequestOutcome:
     # For a usage correction on the replica whose budget booked the expiry's
     # estimate: that request id, so the estimate is replaced by the bill.
     expiry_estimate_ref: str | None = None
+    # Attribution labels (``{dimension: label}``) a handler knows beyond what
+    # the request middleware bound (see :mod:`headroom.proxy.attribution`).
+    # Merged over the context's labels, for dimensions the operator enabled.
+    # ``client`` / ``project`` above win their own dimensions while those are
+    # enabled and resolved by their built-ins (see ``emit_request_outcome``).
+    attribution: Mapping[str, str] | None = None
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -566,13 +574,15 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
         return
     outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)
     billed = outcome.provider_input_tokens
+    project = outcome.project or get_current_project()
     record = getattr(handler.metrics, "record_usage_correction", None)
     if record is not None:
         await record(
             outcome.provider,
             model=outcome.model,
-            project=outcome.project or get_current_project(),
+            project=project,
             client=outcome.client,
+            attribution=_outcome_attribution(outcome, project),
             input_tokens=billed,
             output_tokens=outcome.output_tokens,
             cache_read_tokens=outcome.cache_read_tokens,
@@ -634,6 +644,62 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
     )
 
 
+#: Request-log tags that name the harness in ``/stats``' ``agent_usage``
+#: (``server._classify_agent_from_log``). That section is shown to every
+#: caller, network ones included, so a label never writes these tags: a
+#: replaced ``client`` resolver or a ``stack`` label could name a machine or a
+#: person there. Labels reach ``by_dimension``, which the stats gate hides.
+_AGENT_USAGE_TAGS: frozenset[str] = frozenset({"client", "stack", "headroom-stack"})
+
+
+def _discovered_project(project: str, resolved: str | None) -> bool:
+    """Whether the legacy ``project`` names a project the resolved label does not.
+
+    Both are decoded exactly once, so they compare as they are. Only a handler
+    that found a different project (Codex project context) replaces the label.
+    """
+    return resolved is None or project != resolved
+
+
+def _outcome_attribution(outcome: RequestOutcome, project: str | None) -> dict[str, str]:
+    """The labels ``outcome`` books; ``project`` is its legacy project."""
+    from headroom.proxy.attribution import (
+        _builtin_label_applies,
+        dimension_enabled,
+        get_current_attribution,
+        merge_attribution,
+        normalize_attribution,
+    )
+
+    # Every attribution label for this request: what the middleware resolved,
+    # then what the handler knew, then the two legacy fields, so a project the
+    # handler identified late (Codex project context) wins over the header.
+    # The legacy fields win because ``projects`` and the ledger's ``client``
+    # key book them too, and the two spellings must not disagree. A dimension
+    # the operator turned off (``-client``) is still left out, and one whose
+    # resolver an extension replaced keeps the label that resolver gave. The
+    # legacy ``projects`` map and ledger ``client`` key still book what the
+    # proxy detected.
+    # What a handler supplies obeys the same switches as what it binds: a
+    # dimension that is off, or removed with ``-name``, is not booked from it.
+    handler_labels = {
+        name: label
+        for name, label in normalize_attribution(outcome.attribution).items()
+        if dimension_enabled(name)
+    }
+    bound_labels = get_current_attribution()
+    return merge_attribution(
+        bound_labels,
+        handler_labels,
+        {"project": project}
+        if project
+        and _discovered_project(project, bound_labels.get("project"))
+        and _builtin_label_applies("project")
+        else None,
+        {"client": outcome.client} if outcome.client and _builtin_label_applies("client") else None,
+    )
+
+
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     """Single funnel for per-request bookkeeping. The contract.
 
@@ -667,6 +733,12 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if/when another contract surface emerges, but YAGNI.
     """
     from headroom.copilot_auth import consume_request_routed_to_copilot
+    from headroom.proxy.attribution import (
+        _builtin_label_applies,
+        booking_attribution,
+        enabled_dimensions,
+        get_current_conversation,
+    )
     from headroom.proxy.cost import _summarize_transforms
     from headroom.proxy.models import RequestLog
     from headroom.proxy.project_context import get_current_project
@@ -795,6 +867,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
 
+    attribution = _outcome_attribution(outcome, project)
+
     # Savings that are new to this conversation: the part of this request's
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
     # that do not distinguish. See ``conversation_savings``.
@@ -868,12 +942,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                     transforms_applied=tuple(str(t) for t in (outcome.transforms_applied or ())),
                     tokens_saved=outcome.tokens_saved,
                     novel_tokens_saved=novel_tokens_saved,
-                    attribution={
-                        dimension: label
-                        for dimension, label in (("project", project), ("client", outcome.client))
-                        if label
-                    },
-                    conversation_key=outcome.conversation_key,
+                    attribution=attribution,
+                    # The handler's key when it derived one; else the conversation
+                    # the client named (Claude Code's session id), for reporting.
+                    conversation_key=outcome.conversation_key or get_current_conversation(),
                     original_tokens=outcome.original_tokens,
                     output_tokens_saved=output_tokens_saved_est,
                 ),
@@ -916,41 +988,44 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
-    # 1. Prometheus / SavingsTracker.
-    await handler.metrics.record_request(
-        provider=outcome.provider,
-        model=outcome.model,
-        input_tokens=billed_input_tokens,
-        output_tokens=outcome.output_tokens,
-        tokens_saved=booked_tokens_saved,
-        replayed_tokens_saved=replayed_tokens_saved,
-        latency_ms=outcome.total_latency_ms,
-        cached=outcome.cache_hit,
-        overhead_ms=outcome.overhead_ms,
-        ttfb_ms=outcome.ttfb_ms,
-        pipeline_timing=pipeline_timing,
-        waste_signals=outcome.waste_signals,
-        cache_read_tokens=outcome.cache_read_tokens,
-        cache_write_tokens=outcome.cache_write_tokens,
-        cache_write_5m_tokens=outcome.cache_write_5m_tokens,
-        cache_write_1h_tokens=outcome.cache_write_1h_tokens,
-        uncached_input_tokens=outcome.uncached_input_tokens,
-        attempted_input_tokens=outcome.attempted_input_tokens,
-        output_tokens_saved=output_tokens_saved_est,
-        output_tokens_saved_high=output_tokens_saved_high_est,
-        project=project,
-        client=outcome.client,
-        tool_search_saved=tool_search_saved,
-        local_input_tokens=outcome.optimized_tokens,
-        savings_attribution=savings_breakdown,
-        # Already handed to the cost tracker below; the metrics path needs it
-        # too now that it prices savings cache-aware. An inferred write is the
-        # same tokens as `uncached_input_tokens` and carries no write premium,
-        # so counting it as a write would both double it and apply a premium
-        # OpenAI never charges.
-        cache_inferred=outcome.cache_inferred,
-        input_provider_reported=input_provider_reported,
-    )
+    # 1. Prometheus / SavingsTracker. OpenTelemetry attributes read the labels
+    #    booked here, late discoveries included (see booking_attribution).
+    with booking_attribution(attribution):
+        await handler.metrics.record_request(
+            provider=outcome.provider,
+            model=outcome.model,
+            input_tokens=billed_input_tokens,
+            output_tokens=outcome.output_tokens,
+            tokens_saved=booked_tokens_saved,
+            replayed_tokens_saved=replayed_tokens_saved,
+            latency_ms=outcome.total_latency_ms,
+            cached=outcome.cache_hit,
+            overhead_ms=outcome.overhead_ms,
+            ttfb_ms=outcome.ttfb_ms,
+            pipeline_timing=pipeline_timing,
+            waste_signals=outcome.waste_signals,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_input_tokens=outcome.uncached_input_tokens,
+            attempted_input_tokens=outcome.attempted_input_tokens,
+            output_tokens_saved=output_tokens_saved_est,
+            output_tokens_saved_high=output_tokens_saved_high_est,
+            project=project,
+            client=outcome.client,
+            attribution=attribution,
+            tool_search_saved=tool_search_saved,
+            local_input_tokens=outcome.optimized_tokens,
+            savings_attribution=savings_breakdown,
+            # Already handed to the cost tracker below; the metrics path needs it
+            # too now that it prices savings cache-aware. An inferred write is the
+            # same tokens as `uncached_input_tokens` and carries no write premium,
+            # so counting it as a write would both double it and apply a premium
+            # OpenAI never charges.
+            cache_inferred=outcome.cache_inferred,
+            input_provider_reported=input_provider_reported,
+        )
 
     # 2. Cost tracker (optional).
     cost_tracker = getattr(handler, "cost_tracker", None)
@@ -988,10 +1063,35 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     request_logger = getattr(handler, "logger", None)
     if request_logger is not None:
         log_tags = public_tags(outcome.tags)
-        if outcome.client:
-            log_tags["client"] = outcome.client
-        if project:
-            log_tags["project"] = project
+        # The ``project`` tag is what the proxy detected, as it always was,
+        # except for a dimension the operator listed: there the tag is its
+        # resolver's label, so a replaced resolver shows here too. A label a
+        # client merely named through ``labels`` does not. The ``client`` tag
+        # is always the harness the proxy detected (see _AGENT_USAGE_TAGS).
+        listed = enabled_dimensions()
+        detected_client = (
+            attribution.get("client")
+            if "client" in listed and _builtin_label_applies("client")
+            else None
+        )
+        client_tag = outcome.client or detected_client
+        if client_tag:
+            log_tags["client"] = client_tag
+        project_tag = (attribution.get("project") if "project" in listed else None) or project
+        if project_tag:
+            log_tags["project"] = project_tag
+        for dimension, label in attribution.items():
+            # The stats reader sums these tags as savings, so only the proxy
+            # writes them: a label of the same name never reaches them.
+            if dimension in TOOL_SCHEMA_SAVINGS_TAGS or dimension in _AGENT_USAGE_TAGS:
+                continue
+            # A listed dimension's label is its resolver's, which outranks the
+            # ``X-Headroom-<name>`` tag a client sent under the same key,
+            # whatever the dimension's spelling (``user_id`` included).
+            if dimension in listed:
+                log_tags[dimension] = label
+            else:
+                log_tags.setdefault(dimension, label)
         request_logger.log(
             RequestLog(
                 request_id=outcome.request_id,

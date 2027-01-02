@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -906,6 +906,7 @@ class PrometheusMetrics:
         input_provider_reported: bool = False,
         project: str | None = None,
         client: str | None = None,
+        attribution: Mapping[str, str] | None = None,
     ) -> None:
         """Usage that arrived after its request was booked (a late gateway
         relay): token totals and the persisted savings ledgers, with nothing
@@ -951,6 +952,7 @@ class PrometheusMetrics:
                 provider=provider,
                 agent=client,
                 project=project,
+                attribution=attribution,
                 total_input_tokens=total_input_tokens,
                 total_input_cost_usd=total_input_cost_usd,
                 output_tokens=output_tokens,
@@ -985,6 +987,9 @@ class PrometheusMetrics:
         output_tokens_saved_high: int | None = None,
         project: str | None = None,
         client: str | None = None,
+        # ``{dimension: label}`` for this request (headroom.proxy.attribution).
+        # Booked per dimension by the savings tracker and written to the ledger.
+        attribution: Mapping[str, str] | None = None,
         tool_search_saved: int = 0,
         # The share of ``tokens_saved`` an earlier turn of the conversation
         # already removed. Counted as tokens like the rest, priced against the
@@ -1274,6 +1279,7 @@ class PrometheusMetrics:
                 provider=provider,
                 agent=client,
                 project=project,
+                attribution=attribution,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 uncached_input_tokens=uncached_input_tokens,
@@ -1342,6 +1348,7 @@ class PrometheusMetrics:
                 model=model,
                 client=client or "proxy",
                 source="proxy",
+                attribution=attribution,
                 # The two layers, kept APART on disk. They price against
                 # different regions of the request (live zone vs cached prefix)
                 # and therefore at different rates, so a ledger that stores only

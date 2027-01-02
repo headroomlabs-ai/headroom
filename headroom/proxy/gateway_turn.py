@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import functools
+import itertools
 import json
 import logging
 import math
@@ -79,6 +81,7 @@ from headroom.proxy.gateway_shared_turns import (
     claim_window_open,
     decode_outcome,
     encode_outcome,
+    handler_labels,
 )
 from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
 from headroom.proxy.outcome import RequestOutcome
@@ -765,6 +768,10 @@ class PendingTurn:
     evicted: bool = False
     # The bookings were handed to :func:`book_turn`: a retry adds no usage.
     booked: bool = False
+    # The request half's context. The draft is recorded later, from another
+    # request (the response half, or whichever one sweeps the expiry), so it
+    # is recorded in this copy: its labels and conversation are the turn's own.
+    context: contextvars.Context | None = None
     # config.mode="ccr" with markers inserted and re-drive allowed: the
     # response half answers headroom_retrieve calls itself (see arm_ccr_redrive).
     ccr_armed: bool = False
@@ -1151,27 +1158,62 @@ def _held_bytes(turn: PendingTurn) -> int:
     return held
 
 
+def _request_labels(turn: PendingTurn | None = None) -> dict[str, Any]:
+    """The attribution of ``turn``'s request half (default: the current request),
+    for a record booked where that request's context is gone: another replica,
+    or a relay that arrives after the turn expired."""
+    from headroom.proxy.attribution import get_current_attribution, get_current_conversation
+    from headroom.proxy.project_context import get_current_project
+
+    def read() -> dict[str, Any]:
+        return {
+            "labels": dict(get_current_attribution()),
+            "project": get_current_project(),
+            "conversation": get_current_conversation(),
+        }
+
+    if turn is None:
+        return read()
+    return turn.context.copy().run(read) if turn.context is not None else {}
+
+
+def _bind_labels(record: dict[str, Any]) -> None:
+    """Replace the context's attribution with what :func:`_request_labels` kept
+    in ``record``; none for a record without any. Call it in a task or context
+    of the booking's own."""
+    from headroom.proxy.attribution import (
+        normalize_attribution,
+        set_current_attribution,
+        set_current_conversation,
+    )
+    from headroom.proxy.project_context import set_current_project
+
+    set_current_attribution(normalize_attribution(record.get("labels")))
+    set_current_project(record.get("project"))
+    set_current_conversation(record.get("conversation"))
+
+
 def _forget_booking(bookings: dict[str, Any], turn_id: str, _task: Any) -> None:
     bookings.pop(turn_id, None)
 
 
-def _spawn(coro: Any) -> asyncio.Task[Any] | None:
+def _spawn(coro: Any, context: contextvars.Context | None = None) -> asyncio.Task[Any] | None:
     """Schedule bookkeeping on the running loop; ``None`` when there is none."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         coro.close()
         return None
-    task = loop.create_task(coro)
+    task = loop.create_task(coro, context=context)
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return task
 
 
-async def _shielded(coro: Any) -> Any:
+async def _shielded(coro: Any, context: contextvars.Context | None = None) -> Any:
     """Await ``coro`` as a task that a cancel of the caller leaves running
     (and that :data:`_BACKGROUND_TASKS` keeps alive until it ends)."""
-    task = asyncio.ensure_future(coro)
+    task = asyncio.get_running_loop().create_task(coro, context=context)
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return await asyncio.shield(task)
@@ -1249,12 +1291,14 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
     """Leave a tombstone for a turn booked without usage, so its late relay
     can still book the usage (see :func:`book_late_relay`)."""
     relayed = bool(turn.call_usages)
+    bound = _request_labels(turn)
     tombstone = {
         "request_id": draft.request_id,
         "provider": draft.provider,
         "model": draft.model,
         "client": draft.client,
-        "project": draft.project,
+        "project": draft.project or bound.get("project"),
+        "labels": bound.get("labels"),
         # What the expiry booked as an estimated prompt (none once rounds
         # had relayed their billed usage); a late relay books only the
         # provider's input beyond it.
@@ -1392,7 +1436,8 @@ def leave_rows(proxy: Any, turn_id: str, rows: list[RequestOutcome]) -> None:
     # The budget holding an expiry's estimate ends with this process: the next
     # one books what the bill adds to that estimate, as any other replica does.
     records = [encode_outcome(dataclasses.replace(r, expiry_estimate_ref=None)) for r in rows]
-    if shared is None or not shared.leave(turn_id, records):
+    labels = {**_request_labels(), "attributions": [handler_labels(r) for r in rows]}
+    if shared is None or not shared.leave(turn_id, records, labels):
         logger.error(
             "gateway turn %s: %d usage row(s) not booked before shutdown are lost: %s",
             turn_id,
@@ -1415,16 +1460,20 @@ async def book_left_over(proxy: Any, turn_id: str | None = None) -> tuple[bool, 
             retry = retry or record is CLAIMED or record is UNAVAILABLE
             continue
         try:
-            rows = [decode_outcome(row) for row in record["rows"]]
+            own = itertools.chain(record.get("attributions") or (), itertools.repeat(None))
+            rows = [decode_outcome(row, labels) for row, labels in zip(record["rows"], own)]
         except (KeyError, TypeError, ValueError) as exc:
             logger.warning("gateway turns: left rows %s unusable here (%s)", name, exc)
             shared.release_left(name)  # a replica of the version that wrote them can
             continue
+        bound = _request_labels()
+        _bind_labels(record)  # not those of the relay or sweep that found them
         try:
             await book_rows(proxy, str(record["turn_id"]), rows)
         except Exception:  # logged by book_rows; what failed may have run in part
             logger.warning("gateway turns: left rows %s were not all booked", name)
         finally:
+            _bind_labels(bound)
             shared.settle_left(name)
         booked = True
     return booked, retry
@@ -1506,6 +1555,7 @@ async def book_late_relay(
             expiry_booked_input_tokens=booked,
             expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
         )
+        _bind_labels(tombstone)  # the turn's, not this relay's
         await book_rows(proxy, turn_id, [correction])
     logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
     return _late_answer(turn_id, usage)
@@ -1612,10 +1662,13 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     waiting = list(orphans) if orphans else []
     if orphans:
         orphans.clear()
-    for rows in (waiting, bookings):
+    # Never the sweeping request's context: an orphan's own is gone, so it is
+    # recorded with none (no labels beats someone else's).
+    own = turn.context.copy() if turn.context else contextvars.Context()
+    for rows, context in ((waiting, contextvars.Context()), (bookings, own)):
         if not rows:
             continue
-        task = _spawn(book_rows(proxy, turn.turn_id, rows))
+        task = _spawn(book_rows(proxy, turn.turn_id, rows), context=context)
         if task is not None and rows is bookings and registry is not None:
             registry.expiry_bookings[turn.turn_id] = task
             task.add_done_callback(
@@ -2555,6 +2608,7 @@ def register_pending_turn(
         client=client,
         ccr_armed=ccr_armed,
         wire_shape=wire_shape,
+        context=contextvars.copy_context(),
         history=history if ccr_armed else None,
         steering_block=steering_block,
         requested_cache_ttl=_requested_cache_ttl.get(),
@@ -2576,6 +2630,8 @@ def register_pending_turn(
             "model": model,
             "client": client,
             "wire_shape": wire_shape,
+            **_request_labels(),
+            "attribution": handler_labels(outcome_draft),
         }
         stored = shared.put(turn_id, record, ttl)
         turn.shared = stored is True
@@ -2682,12 +2738,14 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None
     if not isinstance(record, dict):
         return None, record is UNAVAILABLE or record is CLAIMED
     try:
-        draft = decode_outcome(record["outcome"])
+        draft = decode_outcome(record["outcome"], record.get("attribution"))
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
         shared.unclaim(turn_id)  # its owner can still book its own copy
         return None, False
     now = time.time()
+    context = contextvars.Context()
+    context.run(_bind_labels, record)
     return PendingTurn(
         turn_id=turn_id,
         session_key=record.get("session_key"),
@@ -2703,6 +2761,7 @@ def turn_from_shared_store(proxy: Any, turn_id: str) -> tuple[PendingTurn | None
         client=record.get("client"),
         wire_shape=record.get("wire_shape"),
         claimed=True,
+        context=context,
     ), False
 
 
@@ -3231,7 +3290,9 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             bookings = turn_bookings(turn, turn.outcome_draft, status=status, latency_ms=latency_ms)
             turn.outcome_draft = None
             turn.booked = booking = True
-            await _shielded(book_turn(proxy, turn, bookings))
+            # This is the response half's request; book the turn's own labels.
+            own = turn.context.copy() if turn.context else None
+            await _shielded(book_turn(proxy, turn, bookings), context=own)
         _emit_response_received(
             proxy, turn, final_response if final_response is not None else response, status
         )
