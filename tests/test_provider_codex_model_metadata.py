@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from headroom.providers.codex import (
 from headroom.providers.codex.model_metadata import (
     codex_model_registry_entry,
     fetch_chatgpt_codex_model_entries,
+    fetch_chatgpt_codex_models_response,
     normalize_codex_registry_headers,
     synthetic_model_get_response,
     synthetic_models_list_response,
@@ -161,3 +163,75 @@ def test_codex_model_registry_entry_preserves_upstream_fields_and_defaults() -> 
     assert entry["default_reasoning_level"] == "medium"
     assert entry["supports_parallel_tool_calls"] is True
     assert entry["supported_in_api"] is True
+
+
+class _FakeRegistryClient:
+    def __init__(self, status_code: int = 200) -> None:
+        self.status_code = status_code
+        self.calls: list[str] = []
+
+    async def get(self, url, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append(url)
+        return httpx.Response(
+            self.status_code,
+            json={"models": [{"slug": "gpt-6.2-sol"}, {"slug": "gpt-6-astra"}]},
+        )
+
+
+@pytest.mark.asyncio
+async def test_codex_models_response_surfaces_client_version_and_catalog_size(caplog) -> None:  # type: ignore[no-untyped-def]
+    client = _FakeRegistryClient()
+
+    with caplog.at_level(logging.INFO, logger="headroom.providers.codex.model_metadata"):
+        response = await fetch_chatgpt_codex_models_response(
+            client,
+            {"authorization": "Bearer token", "chatgpt-account-id": "acct"},
+            "0.160.1",
+        )
+
+    assert response is not None
+    assert response.status_code == 200
+    assert response.headers["x-headroom-codex-client-version"] == "0.160.1"
+    assert response.headers["x-headroom-codex-catalog-size"] == "2"
+    assert "client_version='0.160.1'" in caplog.text
+    assert "gpt-6.2-sol" in caplog.text
+    assert "gpt-6-astra" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_codex_models_response_surfaces_default_client_version() -> None:
+    response = await fetch_chatgpt_codex_models_response(
+        _FakeRegistryClient(),
+        {"authorization": "Bearer token", "chatgpt-account-id": "acct"},
+        None,
+    )
+
+    assert response is not None
+    assert response.headers["x-headroom-codex-client-version"] == "0.130.0"
+    assert response.headers["x-headroom-codex-catalog-size"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_codex_models_response_omits_unsafe_client_version_header() -> None:
+    response = await fetch_chatgpt_codex_models_response(
+        _FakeRegistryClient(),
+        {"authorization": "Bearer token", "chatgpt-account-id": "acct"},
+        "0.160.1\r\nx-injected: 1",
+    )
+
+    assert response is not None
+    assert response.status_code == 200
+    assert "x-headroom-codex-client-version" not in response.headers
+    assert "x-injected" not in response.headers
+    assert response.headers["x-headroom-codex-catalog-size"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_codex_models_response_upstream_failure_returns_none() -> None:
+    response = await fetch_chatgpt_codex_models_response(
+        _FakeRegistryClient(status_code=500),
+        {"authorization": "Bearer token", "chatgpt-account-id": "acct"},
+        "0.160.1",
+    )
+
+    assert response is None
