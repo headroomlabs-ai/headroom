@@ -303,8 +303,10 @@ _ANTHROPIC_CCR_TOOL_SNAPSHOT_BYTES = (
     b'"description":"Get back the exact original of content Headroom '
     b"shortened. A marker such as [N lines compressed to M. Retrieve more: "
     b"hash=...] or <<ccr:HASH ...>> means content was removed and is not "
-    b"shown. If your answer could depend on it, call this with that hash "
-    b"before answering; do not guess. It returns output that was already "
+    b"shown. Text next to a marker may be shortened and is not exact; the "
+    b"original this returns is authoritative. If your answer could depend "
+    b"on it, call this with that hash before answering; do not guess. It "
+    b"returns output that was already "
     b"produced (it does not re-run a command or read a file) and is "
     b'cheap.",'
     b'"input_schema":{"type":"object",'
@@ -321,8 +323,10 @@ _OPENAI_CCR_TOOL_SNAPSHOT_BYTES = (
     b'"description":"Get back the exact original of content Headroom '
     b"shortened. A marker such as [N lines compressed to M. Retrieve more: "
     b"hash=...] or <<ccr:HASH ...>> means content was removed and is not "
-    b"shown. If your answer could depend on it, call this with that hash "
-    b"before answering; do not guess. It returns output that was already "
+    b"shown. Text next to a marker may be shortened and is not exact; the "
+    b"original this returns is authoritative. If your answer could depend "
+    b"on it, call this with that hash before answering; do not guess. It "
+    b"returns output that was already "
     b"produced (it does not re-run a command or read a file) and is "
     b'cheap.",'
     b'"parameters":{"type":"object",'

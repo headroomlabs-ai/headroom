@@ -75,7 +75,7 @@ class _FakeModel:
         return [[1.0 if i < 2 else 0.0 for i in range(len(row))] for row in input_ids]
 
 
-def test_remote_kompress_compressor_emits_original_content_preserved(monkeypatch) -> None:
+def test_remote_kompress_compressor_emits_original_intact(monkeypatch) -> None:
     from headroom.transforms.kompress_remote import RemoteKompressCompressor
 
     class _FakeResponse:
@@ -103,13 +103,10 @@ def test_remote_kompress_compressor_emits_original_content_preserved(monkeypatch
     c.config.enable_ccr = True
 
     result = c.compress("line one\nline two\nline three " * 20)
-    assert (
-        "Original content preserved. Retrieve more: hash=cafebabecafebabecafebabe"
-        in result.compressed
-    )
+    assert "Original intact. Retrieve more: hash=cafebabecafebabecafebabe" in result.compressed
 
 
-def test_kompress_compressor_emits_original_content_preserved(monkeypatch) -> None:
+def test_kompress_compressor_emits_original_intact(monkeypatch) -> None:
     from headroom.transforms.kompress_compressor import KompressCompressor
 
     compressor = KompressCompressor()
@@ -125,13 +122,10 @@ def test_kompress_compressor_emits_original_content_preserved(monkeypatch) -> No
     )
 
     result = compressor.compress("line one\nline two\nline three " * 20)
-    assert (
-        "Original content preserved. Retrieve more: hash=cafebabecafebabecafebabe"
-        in result.compressed
-    )
+    assert "Original intact. Retrieve more: hash=cafebabecafebabecafebabe" in result.compressed
 
 
-def test_kompress_compressor_batch_emits_original_content_preserved(monkeypatch) -> None:
+def test_kompress_compressor_batch_emits_original_intact(monkeypatch) -> None:
     from headroom.transforms.kompress_compressor import KompressCompressor
 
     compressor = KompressCompressor()
@@ -149,10 +143,7 @@ def test_kompress_compressor_batch_emits_original_content_preserved(monkeypatch)
 
     results = compressor.compress_batch(["line one\nline two\nline three " * 20])
     assert len(results) == 1
-    assert (
-        "Original content preserved. Retrieve more: hash=cafebabecafebabecafebabe"
-        in results[0].compressed
-    )
+    assert "Original intact. Retrieve more: hash=cafebabecafebabecafebabe" in results[0].compressed
 
 
 def test_has_new_ccr_markers_detects_hash_not_seen_in_previous_forward() -> None:
