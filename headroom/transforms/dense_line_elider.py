@@ -44,18 +44,36 @@ _PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
 # A wide CSV row has many short cells and none of the syntax that minified code,
 # markup or key=value dumps carry.
 MIN_CSV_CELLS = 8
-_QUOTED_CELL = re.compile(r'"(?:[^"]|"")*"')
-_CODE_SYNTAX = re.compile(r"[{}()\[\]<>;=]")
+_CODE_SYNTAX = frozenset("{}()[]<>;=")
 
 
 def _is_csv_row(line: str) -> bool:
-    bare = _QUOTED_CELL.sub('""', line)
-    cells = bare.split(",")
-    return (
-        len(cells) >= MIN_CSV_CELLS
-        and max(map(len, cells)) < MIN_LINE_CHARS
-        and not _CODE_SYNTAX.search(bare)
-    )
+    """One pass, constant memory; a quoted field counts at its original width."""
+    cells = 1
+    width = 0
+    quoted = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        i += 1
+        width += 1
+        if width >= MIN_LINE_CHARS:
+            return False
+        if quoted:
+            if ch == '"':
+                if line[i : i + 1] == '"':
+                    i += 1
+                    width += 1
+                else:
+                    quoted = False
+        elif ch == '"':
+            quoted = True
+        elif ch == ",":
+            cells += 1
+            width = 0
+        elif ch in _CODE_SYNTAX:
+            return False
+    return cells >= MIN_CSV_CELLS and not quoted
 
 
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:

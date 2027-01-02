@@ -308,3 +308,19 @@ def test_wide_csv_rows_are_kept_through_the_router(wrap):
 def test_comma_heavy_minified_code_is_still_elided():
     line = MINIFIED_JS.replace(";", ",").replace("=", ":")
     assert elide_dense_lines(line)[1] == 1
+
+
+def test_long_quoted_field_in_a_wide_row_is_still_elided():
+    line = 'a,b,c,d,e,f,g,"' + "A" * 4096 + '"'
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_long_quoted_asset_in_minified_js_is_still_elided():
+    line = 'f(1,2,3,4,5,6,7,"data:image/png;base64,' + "A" * 4096 + '")'
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_wide_csv_keeps_embedded_commas_and_doubled_quotes():
+    cells = ['"x, ""y"", z"' if j % 7 == 0 else f"{j:06d}" for j in range(57)]
+    text = "\n".join(",".join(cells) for _ in range(10))
+    assert elide_dense_lines(text) == (text, 0)
