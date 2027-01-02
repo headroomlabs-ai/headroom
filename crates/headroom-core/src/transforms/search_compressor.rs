@@ -364,7 +364,7 @@ impl SearchCompressor {
         }
 
         let parsed_empty = parsed.is_empty();
-        let parsed_count: usize = parsed.values().map(|fm| fm.matches.len()).sum();
+        let parsed_count = match_count(&parsed);
         let original_count = parsed_count.saturating_add(stats.lines_oversized);
 
         let mut scored = parsed;
@@ -372,13 +372,13 @@ impl SearchCompressor {
 
         let selected = self.select_matches(&scored, bias, &mut stats);
         let dropped_bytes = match_bytes(&scored).saturating_sub(match_bytes(&selected));
-        let drops = dropped_bytes > 0 || other_lines > 0;
+        let drops = match_count(&selected) < parsed_count || other_lines > 0;
         if drops && stats.lines_oversized == 0 && dropped_bytes < self.config.min_dropped_bytes {
             return (unchanged(content, original_count, scored.len()), stats);
         }
 
         let (compressed_body, summaries) = self.format_output(&selected, &scored);
-        let compressed_count: usize = selected.values().map(|fm| fm.matches.len()).sum();
+        let compressed_count = match_count(&selected);
         let ratio = compressed_body.len() as f64 / content.len().max(1) as f64;
 
         let mut compressed = compressed_body;
@@ -695,6 +695,10 @@ impl SearchCompressor {
 
         (lines.join("\n"), summaries)
     }
+}
+
+fn match_count(files: &BTreeMap<String, FileMatches>) -> usize {
+    files.values().map(|fm| fm.matches.len()).sum()
 }
 
 fn match_bytes(files: &BTreeMap<String, FileMatches>) -> usize {
@@ -1489,6 +1493,10 @@ mod tests {
                 .collect()
         };
         let store = InMemoryCcrStore::new();
+        // Matches of blank lines hold no bytes, and say where the blanks are.
+        let blanks: String = (1..100).map(|i| format!("src/a.py:{i}:\n")).collect();
+        let (r, _) = c.compress_with_store(&blanks, "", 1.0, Some(&store));
+        assert_eq!(r.compressed, blanks);
         for (rows, drops) in [(100, false), (2000, true)] {
             let text = search(rows);
             let (r, _) = c.compress_with_store(&text, "", 1.0, Some(&store));
