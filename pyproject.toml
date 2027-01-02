@@ -158,7 +158,7 @@ vertex = [
 # as a transitive dependency and the existing code_compressor.py node-walk
 # logic continues to work.  See issue #1216.
 code = [
-    "tree-sitter-language-pack>=0.10.0,<1.0",
+    "tree-sitter-language-pack>=0.10.0,<3.0",
     "tree-sitter>=0.26.0,<0.28",
 ]
 # ML-based compression with Kompress (ModernBERT).
