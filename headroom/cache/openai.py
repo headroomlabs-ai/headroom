@@ -270,7 +270,10 @@ class OpenAICacheOptimizer(BaseCacheOptimizer):
                             stabilized = result.static_content
 
                             if effective_config.normalize_whitespace:
-                                stabilized = self._normalize_whitespace(stabilized)
+                                stabilized = self._normalize_whitespace(
+                                    stabilized,
+                                    collapse_blank_lines=effective_config.collapse_blank_lines,
+                                )
 
                             if result.dynamic_content:
                                 dynamic_section = self._format_dynamic_section(
