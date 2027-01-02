@@ -3002,6 +3002,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     """``POST /v1/compress/response`` — finish or re-drive a pending turn."""
     from fastapi.responses import JSONResponse
 
+    from headroom.ccr.context_mode import save_from_history, written_ids
     from headroom.proxy.helpers import _read_request_json, invalid_request_body_message
 
     try:
@@ -3162,6 +3163,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     redriven = booking = False
     turn.in_flight = True
     try:
+        if turn.history and (written := written_ids(response)):
+            await asyncio.to_thread(save_from_history, turn.history, written)
         if usage is not None and not turn.booked:
             turn.usage = usage if turn.usage is None else turn.usage.merged_with(usage)
             turn.billed = usage if turn.billed is None else turn.billed.summed_with(usage)

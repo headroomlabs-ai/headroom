@@ -1726,6 +1726,11 @@ def _create_default_ccr_backend() -> CompressionStoreBackend | None:
 
     refuse_shared_store_when_stateless(process_is_stateless())
 
+    from ..ccr.context_mode import ContextBackend, context_mode
+
+    if context_mode():
+        return ContextBackend()
+
     backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
     session_store = os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
     if not backend_type and session_store:

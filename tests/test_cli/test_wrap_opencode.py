@@ -2171,12 +2171,13 @@ def test_rewrap_without_the_extra_model_drops_the_stale_extra(
     assert set(models) == {"gpt-4o", "gpt-4.1"}
 
 
+@pytest.mark.parametrize("mode", ["file", "auto"])
 def test_file_mode_temporary_port_is_launch_only(
-    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
     _set_test_home(monkeypatch, tmp_path)
-    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", mode)
     config = tmp_path / ".config" / "opencode" / "opencode.json"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(

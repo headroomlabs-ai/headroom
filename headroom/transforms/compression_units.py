@@ -21,6 +21,7 @@ from .content_router import (
     ContentRouter,
     RouterCompressionResult,
 )
+from .exec_envelope import unwrap_exec_envelope
 
 
 class TokenCounterLike(Protocol):
@@ -292,6 +293,39 @@ def compress_unit_with_router(
 
     tokens_before = tokenizer.count_text(unit.text)
     text_bytes = len(unit.text.encode("utf-8", errors="replace"))
+    envelope = (
+        unwrap_exec_envelope(unit.text)
+        if unit.role == "tool" and check_unit_protection(unit) is None
+        else None
+    )
+    if envelope is not None:
+        fields, output = envelope
+        inner = compress_unit_with_router(
+            replace(unit, text=output),
+            router=router,
+            tokenizer=tokenizer,
+            target_ratio=target_ratio,
+            deadline_started_at=deadline_started_at,
+        )
+        text = fields + inner.compressed
+        tokens_after = tokenizer.count_text(text)
+        if tokens_after < tokens_before:
+            return replace(
+                inner,
+                original=unit.text,
+                compressed=text,
+                modified=True,
+                tokens_before=tokens_before,
+                tokens_after=tokens_after,
+                tokens_saved=tokens_before - tokens_after,
+                transforms_applied=[
+                    f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:exec_envelope",
+                    *inner.transforms_applied,
+                ],
+                reason=None,
+                reason_category="applied",
+                text_bytes=text_bytes,
+            )
     base = UnitCompressionResult(
         original=unit.text,
         compressed=unit.text,
@@ -320,7 +354,23 @@ def compress_unit_with_router(
     if protection_reason is not None:
         return _with_reason(reason=protection_reason)
     if text_bytes < unit.min_bytes:
-        return _with_reason(reason="below_unit_floor")
+        # The floor keeps small text off the lossy compressors; a fold loses nothing.
+        # The caller says which outputs are known not to be file reads.
+        fold = router.fold_below_floor(unit.text) if "fold_small" in unit.metadata else None
+        tokens_after = tokenizer.count_text(fold[0]) if fold else tokens_before
+        if fold is None or tokens_after >= tokens_before:
+            return _with_reason(reason="below_unit_floor")
+        return replace(
+            base,
+            compressed=fold[0],
+            modified=True,
+            tokens_after=tokens_after,
+            tokens_saved=tokens_before - tokens_after,
+            transforms_applied=[
+                f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:{fold[1]}"
+            ],
+            strategy=CompressionStrategy.LOSSLESS.value,
+        )
     if deadline_started_at is not None and not router.share_request_deadline(deadline_started_at):
         return _with_reason(reason="deadline_exceeded")
 

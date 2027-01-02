@@ -3703,7 +3703,10 @@ async def _read_request_json(request: Request) -> dict[str, Any]:
     then JSON-decodes the result.  It raises ``ValueError`` on any
     decompression or parse failure so callers can return a clean 400.
     """
-    return _parse_request_json(await _read_request_body_bytes(request))
+    raw = await _read_request_body_bytes(request)
+    body = _parse_request_json(raw)
+    await apply_context_mode(raw, body)
+    return body
 
 
 def _parse_request_json(raw: bytes) -> dict[str, Any]:
@@ -3739,6 +3742,28 @@ def _parse_request_json(raw: bytes) -> dict[str, Any]:
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
     return result
+
+
+async def apply_context_mode(raw: bytes, body: dict[str, Any]) -> bool:
+    """In CCR context mode, note the request and replace dead references.
+
+    True when ``body`` was changed.
+    """
+    from headroom.ccr import context_mode
+
+    if context_mode.current() is None:
+        return False
+    context_mode.note_request(raw, body)
+    if b"ccr:" not in raw and b"hash=" not in raw:
+        return False
+    from headroom.ccr.dead_ids import drop_dead_references
+
+    changed = await asyncio.to_thread(
+        drop_dead_references, body, lambda key: context_mode.SAVED.get(key) is not None
+    )
+    if changed:
+        logger.info("CCR: replaced unanswerable references in %d message(s)", changed)
+    return bool(changed)
 
 
 async def read_request_json_with_bytes(request: Request) -> tuple[dict[str, Any], bytes]:
@@ -3793,6 +3818,8 @@ async def read_request_json_with_bytes(request: Request) -> tuple[dict[str, Any]
 
     strip_streaming_only_content_fields_in_place(result.get("messages"))
 
+    if await apply_context_mode(raw, result):
+        raw = json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass")
     return result, raw
 
 

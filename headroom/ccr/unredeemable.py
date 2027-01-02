@@ -44,6 +44,34 @@ def retrieval_tool_offered(tools: Any, tool_choice: Any = None) -> bool:
     return client_retrieval_tool_name([{"name": name} for name in names]) is not None
 
 
+# Tools that can open a file on the user's machine: shells and file readers.
+_FILE_TOOLS = frozenset(
+    {
+        *("bash", "shell", "local_shell", "run_shell_command", "execute_command", "exec"),
+        *("exec_command", "shell_command", "terminal", "run_command", "run_terminal_command"),
+        *("read", "read_file", "view"),
+    }
+)
+
+
+def file_tools(tools: list[Any]) -> frozenset[str]:
+    """The names in ``tools`` of those that open a local file."""
+    # OpenAI's hosted shell is named by its type alone, and runs on another machine.
+    local = [t for t in tools if not (isinstance(t, dict) and t.get("type") == "shell")]
+    return frozenset(name for name in _tool_names(local) if name.lower() in _FILE_TOOLS)
+
+
+def file_tool_offered(
+    tools: list[Any], tool_choice: Any = None, inherited: frozenset[str] = frozenset()
+) -> bool:
+    """Whether the model may call a tool that opens a local file.
+
+    ``inherited`` are the file tools of the response this request continues.
+    """
+    allowed = _allowed_tool_names(tool_choice)
+    return any(allowed is None or name in allowed for name in file_tools(tools) | inherited)
+
+
 def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
     """Tool names ``tool_choice`` leaves callable; ``None`` means every declared tool."""
     if isinstance(tool_choice, str):
@@ -91,6 +119,7 @@ def restore_unredeemable_markers(
     endpoint: str,
     request_id: str,
     inserted: Callable[[Any], bool] | None = None,
+    save: Callable[[Any, Any], Any] | None = None,
 ) -> list[Any]:
     """``sent`` with each item that gained a CCR marker put back as the client sent it.
 
@@ -99,7 +128,8 @@ def restore_unredeemable_markers(
     system message the CCR instructions added; when another transform changed
     the count, nothing is restored and a warning is logged. ``inserted`` names
     content blocks the proxy added (proactive expansion): they are kept and
-    skipped when blocks are matched to the client's.
+    skipped when blocks are matched to the client's. ``save(original, item)``
+    may give the item another way back, such as a file, in place of its markers.
     """
     if not isinstance(originals, list):
         return sent
@@ -139,6 +169,10 @@ def restore_unredeemable_markers(
     def restore(item: Any, original: Any) -> Any:
         if item == original:
             return item
+        if save is not None and gained_marker(item, original):
+            saved = save(original, item)
+            if not gained_marker(saved, original):
+                return saved
         content, original_content = (
             (item.get("content"), original.get("content"))
             if isinstance(item, dict) and isinstance(original, dict)
@@ -176,10 +210,10 @@ def restore_unredeemable_markers(
     if not changed:
         return sent
     logger.info(
-        "[%s] CCR: %s offers no retrieval tool; forwarding %d compressed item(s) "
-        "as the client sent them",
+        "[%s] CCR: %s offers no retrieval tool; forwarding %d compressed item(s) %s",
         request_id,
         endpoint,
         changed,
+        "as the client sent them" if save is None else "with their originals in files",
     )
     return head + restored

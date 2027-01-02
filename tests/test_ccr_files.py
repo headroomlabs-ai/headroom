@@ -512,6 +512,42 @@ def test_wrap_file_mode_avoids_hash_proxy(monkeypatch: pytest.MonkeyPatch) -> No
     assert wrap._ensure_proxy_unlocked(8787, True) == (None, 8787)
 
 
+def test_wrap_auto_mode_reuses_only_a_proxy_with_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from headroom.cli import wrap
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "auto")
+    monkeypatch.setenv("HEADROOM_PROXY_EXTENSIONS", "")
+    monkeypatch.setattr(wrap, "_find_persistent_manifest", lambda port: None)
+    monkeypatch.setattr(wrap, "_check_proxy", lambda port: True)
+    monkeypatch.setattr(wrap, "_query_proxy_health", lambda port: {})
+    monkeypatch.setattr(wrap, "_find_available_port", lambda port: port)
+    monkeypatch.setattr(wrap, "_start_proxy", lambda *args, **kwargs: None)
+    assert wrap._ensure_proxy_unlocked(8787, False, agent_type="codex") == (None, 8788)
+    assert wrap._ensure_proxy_unlocked(8787, True) == (None, 8787)
+    assert "no effect with --no-proxy" in capsys.readouterr().out
+
+    running = {"ccr_file_fallback": True, "config": {"backend": "anthropic"}}
+    monkeypatch.setattr(wrap, "_query_proxy_health", lambda port: running)
+    assert wrap._ensure_proxy_unlocked(8787, False, agent_type="codex")[1] == 8787
+
+
+def test_health_says_when_files_are_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "auto")
+    monkeypatch.setenv("HEADROOM_CCR_FILE_DIR", str(tmp_path))
+    app = create_app(ProxyConfig(optimize=True, cache_enabled=False, rate_limit_enabled=False))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as client:
+        health = client.get("/health").json()
+    assert health["ccr_file_fallback"] is True and "ccr_file_retrieval" not in health
+
+
 @pytest.mark.parametrize(
     "call",
     [
@@ -604,3 +640,13 @@ def test_repeated_fetch_survives_responses_cross_turn_dedup(
             {"model": "gpt-4o", "input": items}, model="gpt-4o", request_id="test"
         )
     assert [i.get("output") for i in payload["input"][:4]] == [i.get("output") for i in items[:4]]
+
+
+def test_a_result_with_many_cuts_names_its_file_once(tmp_path: Path) -> None:
+    files = FileRetrieval(tmp_path, tmp_path)
+    original = "a row with everything in it\n" * 400
+    rendered = files.render(original, "".join(f"row {i} <<ccr:{i:012x}>>\n" for i in range(50)))
+    assert rendered.count(str(tmp_path)) == 1
+    path = re.search(r"Read full output: (\S+\.txt)", rendered)
+    assert path and Path(path[1]).read_text() == original
+    assert rendered.count("same file") == 49

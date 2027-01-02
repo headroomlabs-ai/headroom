@@ -404,7 +404,7 @@ _JSON_DECODER = json.JSONDecoder()
 _JSON_MIN_BULK_FRACTION = 0.6
 
 
-def _decode_concatenated_json(content: str) -> list | None:
+def _decode_concatenated_json(content: str, decoder: json.JSONDecoder | None = None) -> list | None:
     """Decode a run of whitespace-separated top-level JSON values.
 
     Web search tools (SerpAPI, Tavily, custom backends) commonly emit
@@ -413,7 +413,7 @@ def _decode_concatenated_json(content: str) -> list | None:
     of decoded values, or None if the text isn't a clean run of JSON values
     separated only by whitespace.
     """
-    decoder = json.JSONDecoder()
+    decoder = decoder or json.JSONDecoder()
     idx, length = 0, len(content)
     items: list = []
     while idx < length:

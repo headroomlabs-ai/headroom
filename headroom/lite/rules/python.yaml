@@ -8,8 +8,9 @@ scope:
 rules:
   - id: python.third-party-warning
     # `.../site-packages/pkg/mod.py:12: DeprecationWarning: ...` plus the
-    # indented source line Python prints under it.
-    drop: '^\s*\S*/(site-packages|dist-packages)/\S+\.py:\d+: \w*Warning: '
+    # indented source line Python prints under it. Other warnings stay: numpy's
+    # `RuntimeWarning: Mean of empty slice` explains a result of `nan`.
+    drop: '^\s*\S*/(site-packages|dist-packages)/\S+\.py:\d+: \w*DeprecationWarning: '
     with_indented: true
     note: '[{n} warnings from installed packages]'
     examples:
@@ -18,10 +19,12 @@ rules:
             /venv/lib/python3.11/site-packages/fastapi/testclient.py:5: StarletteDeprecationWarning: Using `httpx` is deprecated
               from starlette.testclient import TestClient as TestClient  # noqa
           src/app.py:9: UserWarning: config missing
+          /venv/lib/python3.11/site-packages/numpy/mean.py:3: RuntimeWarning: Mean of empty slice
         out: |
           tests/test_api.py::test_get
           [1 warnings from installed packages]
           src/app.py:9: UserWarning: config missing
+          /venv/lib/python3.11/site-packages/numpy/mean.py:3: RuntimeWarning: Mean of empty slice
   - id: python.third-party-warning-location
     # pytest's warnings summary lists `.venv/.../site-packages/x.py:12` alone on a line.
     drop: '^\s*\S*/(site-packages|dist-packages)/\S+\.py:\d+\s*$'

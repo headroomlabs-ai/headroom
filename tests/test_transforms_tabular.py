@@ -823,13 +823,16 @@ def _record_kompress_calls(monkeypatch) -> list[str]:
     return calls
 
 
-def test_router_keeps_ls_output_verbatim(monkeypatch) -> None:
+def test_router_keeps_every_value_of_ls_output(monkeypatch) -> None:
     calls = _record_kompress_calls(monkeypatch)
     payload = _ls_issue_payload()
     result = ContentRouter(ContentRouterConfig()).compress(payload)
-    assert result.compressed == payload
+    # Only the padding between columns goes (command_layout.py).
+    assert [line.split() for line in result.compressed.splitlines()] == [
+        line.split() for line in payload.splitlines()
+    ]
     assert calls == []
-    assert result.strategy_used is CompressionStrategy.TABULAR
+    assert result.strategy_used is CompressionStrategy.LOSSLESS
 
 
 def test_router_does_not_route_a_document_with_a_table_to_tabular(monkeypatch) -> None:

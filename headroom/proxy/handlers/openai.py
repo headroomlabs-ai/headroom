@@ -29,7 +29,12 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
 from headroom.ccr.history_index import HistoryIndex
-from headroom.ccr_files import bind_file_session, bind_http_file_session
+from headroom.ccr_files import (
+    FileRetrieval,
+    bind_file_session,
+    bind_http_file_session,
+    saved_files,
+)
 from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import (
@@ -139,7 +144,12 @@ from headroom.cache.prefix_replay import (
 )
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import CCR_TOOL_NAME, has_ccr_retrieve_tool
-from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
+from headroom.ccr.unredeemable import (
+    file_tool_offered,
+    file_tools,
+    restore_unredeemable_markers,
+    retrieval_tool_offered,
+)
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
 from headroom.copilot_auth import (
     apply_copilot_api_auth,
@@ -1900,9 +1910,15 @@ def _can_serve_openai_chat_stream_retrieval(
 
 
 def _responses_result_without_unredeemable_markers(
-    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+    result: tuple[Any, ...],
+    client_input: list[Any],
+    *,
+    request_id: str,
+    files: FileRetrieval | None = None,
 ) -> tuple[Any, ...]:
     """A Responses compression result with marker-carrying input items restored.
+
+    With ``files``, a shortened tool output stays and names the file its original is in.
 
     The tokens saved it reports shrink by the share of the cut that was undone,
     so savings are booked only for what went out shortened.
@@ -1912,7 +1928,11 @@ def _responses_result_without_unredeemable_markers(
     if not isinstance(sent, list):
         return result
     restored = restore_unredeemable_markers(
-        sent, client_input, endpoint="/v1/responses", request_id=request_id
+        sent,
+        client_input,
+        endpoint="/v1/responses",
+        request_id=request_id,
+        save=files.responses_output if files is not None else None,
     )
     if restored is sent:
         return result
@@ -2558,6 +2578,8 @@ class _WsFrame:
     lane: str | None = None
     # What the beacon reports of its request; its own, never absorbed.
     capture: TurnCapture | None = None
+    # The tools of its request that open a local file.
+    file_tools: frozenset[str] = frozenset()
 
     def absorb(self, other: _WsFrame) -> None:
         """Take ``other``'s savings (never its running total)."""
@@ -2566,6 +2588,21 @@ class _WsFrame:
         accumulate_savings(self.rows, other.rows)
         accumulate_tool_schema_tags(self.tool_tags, other.tool_tags)
         other.saved, other.attempted, other.rows, other.tool_tags = 0, 0, [], {}
+
+
+def _declared_tools(body: dict[str, Any]) -> list[Any]:
+    """The tools a Responses request declares, in ``tools`` or Codex's carrier items."""
+    tools, items = body.get("tools"), body.get("input")
+    return [
+        *(tools if isinstance(tools, list) else ()),
+        # Only the carrier items: a resent earlier call also has a name, but
+        # declares nothing.
+        *(
+            item
+            for item in (items if isinstance(items, list) else ())
+            if isinstance(item, dict) and item.get("type") == "additional_tools"
+        ),
+    ]
 
 
 class _WsTurnMeasures:
@@ -2627,6 +2664,7 @@ class _WsTurnMeasures:
 
     _MAX_FAILED_FRAMES = 16
     _MAX_DEFERRED_CONVERSATIONS = 16
+    _MAX_FILE_TOOL_RESPONSES = 256
 
     def __init__(self, ledger: ConversationSavings | None = None) -> None:
         self._ledger = ledger
@@ -2640,6 +2678,8 @@ class _WsTurnMeasures:
         # Per conversation key, the pair of its newest-sent rewritten frame
         # whose response has ended: what the funnel's baseline must hold.
         self._latest: dict[str, _WsFrame] = {}
+        # Per response id, the file tools its request had; oldest dropped first.
+        self._file_tools: dict[str, frozenset[str]] = {}
 
     def _defer(self, frame: _WsFrame) -> None:
         if not (frame.saved or frame.attempted or frame.rows or frame.tool_tags):
@@ -2712,6 +2752,18 @@ class _WsTurnMeasures:
         if frame is not None and response_id:
             frame.response_id = response_id
             self._named = True
+            if frame.file_tools:
+                self._file_tools[response_id] = frame.file_tools
+                if len(self._file_tools) > self._MAX_FILE_TOOL_RESPONSES:
+                    del self._file_tools[next(iter(self._file_tools))]
+
+    def file_tools_of(self, create: dict[str, Any]) -> frozenset[str]:
+        """The tools of a request that open a local file: those it declares, or
+        when it declares none, those of the response it continues."""
+        declared = _declared_tools(create)
+        if declared or "tools" in create:
+            return file_tools(declared)
+        return self._file_tools.get(str(create.get("previous_response_id")), frozenset())
 
     def ended(self, response_id: str | None, *, completed: bool, lane: str | None = None) -> None:
         """``response.completed`` (``completed``: with usage), ``.failed`` or
@@ -3455,7 +3507,7 @@ class OpenAIHandlerMixin:
             for call_id, name in function_name_by_call_id.items()
             if is_tool_excluded(name, ("headroom_retrieve",))
         }
-        files = getattr(self, "file_retrieval", None)
+        files = saved_files(self)
         if files is not None:
             headroom_retrieve_call_ids |= files.fetched_call_ids(items)
 
@@ -3517,11 +3569,14 @@ class OpenAIHandlerMixin:
         )
 
         read_command_by_call_id: dict[str, str] = {}
+        # Calls of a shell command that is not a file read.
+        foldable_call_ids: set[str] = set()
         protect_reads = read_protection_enabled()
         for item in items:
             if not isinstance(item, dict):
                 continue
             item_type = item.get("type")
+            commands: list[str | None] = []
             if item_type == "function_call":
                 command = _tool_call_command_text(item.get("arguments"))
             elif item_type == "local_shell_call":
@@ -3545,6 +3600,8 @@ class OpenAIHandlerMixin:
                 and (item_type == "custom_tool_call" or _is_read_command(command))
             ):
                 read_command_by_call_id[call_id] = command
+            elif (command or commands) and isinstance(call_id, str):
+                foldable_call_ids.add(call_id)
         # Outputs protected by read-command detection. Also unioned into the
         # cross-turn dedup protection set below: a [↑…] fold of a read would
         # break the exact-bytes contract just like lossy compression would.
@@ -3670,6 +3727,9 @@ class OpenAIHandlerMixin:
                 metadata["compress_assistant"] = "true"
             if role == "user" and item_idx not in live_user_item_idxs and compress_user_units:
                 metadata["compress_user"] = "true"
+            call_id = item.get("call_id") if isinstance(item, dict) else None
+            if isinstance(call_id, str) and call_id in foldable_call_ids:
+                metadata["fold_small"] = "true"
             min_bytes = (
                 self.OPENAI_RESPONSES_MESSAGE_ROUTER_MIN_BYTES
                 if item_type == "message"
@@ -3727,10 +3787,11 @@ class OpenAIHandlerMixin:
             else:
                 large_unit_indexes.append(unit_idx)
         # A continuation (previous_response_id / conversation) carries only
-        # items never forwarded before, so replay may batch them.
+        # items never forwarded before, so it may batch them.
         incremental = bool(payload.get("previous_response_id") or payload.get("conversation"))
-        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")) or (
-            prefix_replay_enabled() and not incremental
+        if (
+            is_cache_mode(getattr(getattr(self, "config", None), "mode", "token"))
+            or not incremental
         ):
             # Appending outputs can push an old below-floor unit into a batch.
             # Preserve its first-forwarded bytes instead of retroactively
@@ -4458,6 +4519,7 @@ class OpenAIHandlerMixin:
         savings_tags: dict[str, Any] | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        inherited_file_tools: frozenset[str] = frozenset(),
         keep_tool_schemas: bool = False,
         output_arm_key: str | None = None,
         token_counter: Any = None,
@@ -4616,22 +4678,22 @@ class OpenAIHandlerMixin:
         # the caller may still add the retrieval tool.
         if client_input is not None and result and isinstance(result[0], dict):
             sent = result[0]
-            sent_tools = sent.get("tools")
-            offered = [
-                *(sent_tools if isinstance(sent_tools, list) else ()),
-                # Only Codex's tool-carrier items: a resent earlier call also
-                # has a name, but declares nothing.
-                *(
-                    item
-                    for item in sent.get("input") or []
-                    if isinstance(item, dict) and item.get("type") == "additional_tools"
-                ),
-            ]
+            offered = _declared_tools(sent)
             if adds_retrieval_tool is not None and adds_retrieval_tool(sent):
                 offered.append({"type": "function", "name": CCR_TOOL_NAME})
             if not retrieval_tool_offered(offered, sent.get("tool_choice")):
-                result = _responses_result_without_unredeemable_markers(
-                    result, client_input, request_id=request_id
+                can_open = file_tool_offered(
+                    offered,
+                    sent.get("tool_choice"),
+                    # A list the client sends replaces the one it continues.
+                    frozenset() if offered or "tools" in sent else inherited_file_tools,
+                )
+                result = await asyncio.to_thread(
+                    _responses_result_without_unredeemable_markers,
+                    result,
+                    client_input,
+                    request_id=request_id,
+                    files=getattr(self, "file_fallback", None) if can_open else None,
                 )
         if len(result) == 8:
             return (*result, timing)
@@ -9909,7 +9971,7 @@ class OpenAIHandlerMixin:
                     return
                 from headroom.config import is_tool_excluded, unwrap_tool_call_name
 
-                files = getattr(self, "file_retrieval", None)
+                files = saved_files(self)
                 if files is not None and files.fetched_call_ids([item]):
                     # A fetched original: exempt the same way. Includes
                     # local_shell_call, which carries no tool name.
@@ -10993,6 +11055,10 @@ class OpenAIHandlerMixin:
                         first_frame.capture = _capture_ws_turn(
                             body, first_msg_received, first_msg_raw
                         )
+                        first_frame.file_tools = ws_measures.file_tools_of(
+                            # As sent: a request hook may have changed its tools.
+                            _unwrap_response_create_body(json.loads(first_msg_raw))
+                        )
                         ws_measures.sent(first_frame, _ws_create_lane(body))
                     await _send_upstream(first_msg_raw)
 
@@ -11159,6 +11225,7 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
+                                    inherited_file_tools=ws_measures.file_tools_of(inner_payload),
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -11511,6 +11578,9 @@ class OpenAIHandlerMixin:
                                     client_frame = _ws_frame()
                                     client_frame.capture = _capture_ws_turn(
                                         _inbound_frame_body, received_msg, msg
+                                    )
+                                    client_frame.file_tools = ws_measures.file_tools_of(
+                                        _unwrap_response_create_body(_outbound_frame_body)
                                     )
                                     ws_measures.sent(
                                         client_frame, _ws_create_lane(_inbound_frame_body)
@@ -12111,7 +12181,12 @@ class OpenAIHandlerMixin:
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
                                 # Headroom's own frame
-                                ws_measures.sent(_WsFrame(), _ws_create_lane(cont))
+                                cont_frame = _WsFrame(
+                                    file_tools=ws_measures.file_tools_of(
+                                        _unwrap_response_create_body(cont)
+                                    )
+                                )
+                                ws_measures.sent(cont_frame, _ws_create_lane(cont))
                                 # The continuation runs on the hidden response's
                                 # lane, so its terminal event must settle its own
                                 # turn, not a later client turn. It stages
@@ -13096,6 +13171,7 @@ class OpenAIHandlerMixin:
             _parse_request_json,
             _read_request_body_bytes,
             _read_request_json,
+            apply_context_mode,
         )
         from headroom.tokenizers.base import hook_token_counts
 
@@ -13162,6 +13238,10 @@ class OpenAIHandlerMixin:
         try:
             original_body_bytes = await _read_request_body_bytes(request)
             body = _parse_request_json(original_body_bytes)
+            options = body.get("config")
+            # ``config.optimize: false`` gets its turn back as sent.
+            if not (isinstance(options, dict) and options.get("optimize") is False):
+                await apply_context_mode(original_body_bytes, body)
         except RequestBodyTooLarge:
             raise
         except Exception:
