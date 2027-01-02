@@ -961,3 +961,329 @@ class TestSubThresholdSessionsDoNotCombine:
         ]
 
         assert detect_loops(sessions) == []
+
+
+class TestShellCallsNameTheirFiles:
+    """A number in a file name says which file; a pagination limit does not (#5443)."""
+
+    @staticmethod
+    def _shell(commands: list[tuple[str, str | None]]) -> list[ToolCall]:
+        return [
+            _call(
+                "Bash",
+                f"call_{i}",
+                {"command": command, **({} if workdir is None else {"workdir": workdir})},
+                msg_index=i,
+            )
+            for i, (command, workdir) in enumerate(commands)
+        ]
+
+    def _loops(self, commands: list[tuple[str, str | None]], cwd: str | None = ""):
+        session = SessionData(session_id="s", tool_calls=self._shell(commands), cwd=cwd)
+        return detect_loops([session])
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"cat reports/{n}.txt", "/repo") for n in range(3)],
+            [(f"cat report_{n}.txt", "/repo") for n in range(3)],
+            [(f"ls runs/{n}/", "/repo") for n in range(3)],
+            [(f"Get-Content reports\\{n}.txt", "C:\\repo") for n in range(3)],
+            [("cat notes.txt", f"/repo/pkg{n}") for n in range(3)],
+            # Extensionless files named by a number are files, not limits.
+            [(f"cat {n}", "/repo") for n in range(3)],
+            [(f"cat -n {n}", "/repo") for n in range(3)],
+            # `-q` takes no value, so the number after it is still a file.
+            [(f"head -q {n}", "/repo") for n in range(3)],
+            [(f"head -qn 5 {n}", "/repo") for n in range(3)],
+            [(f"nl -bn {n}", "/repo") for n in range(3)],
+            # A flag before a file named by a number: `-n` here numbers lines.
+            [(f"cat -n {n}.txt", "/repo") for n in range(3)],
+            # After `--` every word is a file: `-n` and a different numbered file.
+            [(f"head -- -n {n}", "/repo") for n in range(3)],
+            [(f"head -n 5 -- -n {n}", "/repo") for n in range(3)],
+            # A `\` line continuation keeps the next line's words as files.
+            [(f"head -- \\\n  -n {n}", "/repo") for n in range(3)],
+            [(f"Get-Content {n}", "C:\\repo") for n in range(3)],
+            # A read after another command, or behind a prefix, names its files too.
+            [(f"cd src && cat {n}", "/repo") for n in range(3)],
+            [(f"cd src; Get-Content {n}", "C:\\repo") for n in range(3)],
+            [(f"LC_ALL=C sudo -u app cat {n}", "/repo") for n in range(3)],
+            # Searches keep their pattern and files; sed, ls and wc keep their files.
+            [(f"grep -n {code} access.log", "/repo") for code in (404, 500, 503)],
+            [(f"rg -e {code} src", "/repo") for code in (404, 500, 503)],
+            [(f"grep -m 5 TODO {n}", "/repo") for n in range(3)],
+            [(f"sed -n 1p {n}", "/repo") for n in range(3)],
+            [(f"sed -ne 1p {n}", "/repo") for n in range(3)],
+            [(f"ls {n}", "/repo") for n in range(3)],
+            [(f"wc -l {n}", "/repo") for n in range(3)],
+            # Operators end a command with or without spaces around them.
+            [(f"cat {n}|head", "/repo") for n in range(3)],
+            [(f"cat {n};echo done", "/repo") for n in range(3)],
+            [(f"cd src&&cat {n}>out.txt", "/repo") for n in range(3)],
+            # An operator inside quotes is part of the pattern, not the end of grep.
+            [(f"grep 'a|b' {n}", "/repo") for n in range(3)],
+            # The file an input redirection reads is named, for any command.
+            [(f"cat <{n}|head", "/repo") for n in range(3)],
+            [(f"python run.py < {n}", "/repo") for n in range(3)],
+            # A command in parentheses or after a shell keyword names its files too.
+            [(f"lines=$(cat {n})", "/repo") for n in range(3)],
+            [(f"if cat {n}; then echo ok; fi", "/repo") for n in range(3)],
+            # The command around a parenthesis goes on after it, with its own files.
+            [
+                (f"grep ERROR <(gzip -cd baseline.log.gz) logs/2026-12-0{day}*.log", "/repo")
+                for day in (1, 2, 3)
+            ],
+            [(f"cat <(sort base.txt) {n}", "/repo") for n in range(3)],
+            [(f"wc -l $(cat files.txt) {n}", "/repo") for n in range(3)],
+            # A case arm's command starts after its pattern, opened with `(` or not.
+            [
+                (f"case daily in (daily) cat logs/2026-12-0{day}*.log;; esac", "/repo")
+                for day in (1, 2, 3)
+            ],
+            [
+                (
+                    f"diff <(case daily in daily) cat logs/2026-12-0{day}*.log;; esac) base.txt",
+                    "/repo",
+                )
+                for day in (1, 2, 3)
+            ],
+            # A descriptor against its redirection is no file: `2>` moves stderr,
+            # `2 >` reads a file named 2, `1>` moves stdout.
+            [
+                (cmd, "/repo")
+                for cmd in ("cat file 1>/dev/null", "cat file 2>/dev/null", "cat file 2 >/dev/null")
+            ],
+            # A `(` in a comment opens nothing.
+            [
+                (f"grep -F '(' logs/2026-12-0{day}*.log # lines with an opening (", "/repo")
+                for day in (1, 2, 3)
+            ],
+        ],
+        ids=[
+            "numbered-files",
+            "numbered-stems",
+            "numbered-dirs",
+            "windows-files",
+            "workdirs",
+            "numeric-names",
+            "numeric-names-with-flag",
+            "numeric-names-after-switch",
+            "numeric-names-after-grouped-limit",
+            "numeric-names-after-attached-value",
+            "numbered-files-after-flag",
+            "after-end-of-options",
+            "limit-then-end-of-options",
+            "end-of-options-continued-line",
+            "windows-numeric-names",
+            "read-after-cd",
+            "windows-read-after-cd",
+            "read-behind-prefixes",
+            "numeric-grep-patterns",
+            "numeric-rg-patterns",
+            "search-of-numbered-files",
+            "sed-of-numbered-files",
+            "sed-script-from-grouped-options",
+            "ls-of-numbered-dirs",
+            "wc-of-numbered-files",
+            "unspaced-pipe",
+            "unspaced-semicolon",
+            "unspaced-and-and-redirect",
+            "quoted-pipe-in-pattern",
+            "input-redirection",
+            "input-redirection-of-any-command",
+            "command-substitution",
+            "after-a-shell-keyword",
+            "outer-files-after-process-substitution",
+            "outer-operand-after-process-substitution",
+            "outer-operand-after-command-substitution",
+            "case-arm-with-opening-parenthesis",
+            "case-arm-in-process-substitution",
+            "descriptors-against-redirections",
+            "parenthesis-in-a-comment",
+        ],
+    )
+    def test_distinct_files_and_directories_are_not_one_loop(self, commands):
+        calls = self._shell(commands)
+        assert detect_loops([SessionData(session_id="s", tool_calls=calls)]) == []
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"tail -n {50 * (n + 1)} reports/0.txt", "/repo") for n in range(3)],
+            [(f"cat reports/0.txt | head -{50 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"git log -n {n + 5}", "/repo") for n in range(3)],
+            [("cat reports/0.txt", workdir) for workdir in ("/repo", "/repo/", "/repo")],
+            # A limit on a file named by a number still collapses; the name does not.
+            [(f"tail -n {20 * (n + 1)} 0", "/repo") for n in range(3)],
+            # A growing limit before `--` still collapses; the files after it do not change.
+            [(f"head -n {10 * (n + 1)} -- -n 0", "/repo") for n in range(3)],
+            [(f"head -n {10 * (n + 1)} 0.txt", "/repo") for n in range(3)],
+            # The read before a line break ends there: the next line's limit collapses.
+            [
+                (f"head -- /etc/hosts\nhead -n {10 * (n + 1)} /etc/passwd", "/repo")
+                for n in range(3)
+            ],
+            [(f"Get-Content -TotalCount {5 * (n + 1)} 0", "C:\\repo") for n in range(3)],
+            # A limit given through grouped short options or a long option name.
+            [(f"head -qn {10 * (n + 1)} /etc/hosts", "/repo") for n in range(3)],
+            [(f"tail -fn {10 * (n + 1)} logs/app.log", "/repo") for n in range(3)],
+            [(f"more --lines {10 * (n + 1)} notes.txt", "/repo") for n in range(3)],
+            [(f"nl --starting-line-number {n + 1} notes.txt", "/repo") for n in range(3)],
+            # Limits of searches and of reads behind a prefix still collapse.
+            [(f"grep -m {10 * (n + 1)} TODO 0.txt", "/repo") for n in range(3)],
+            [(f"rg -C {n + 1} TODO src", "/repo") for n in range(3)],
+            [(f"sudo tail -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
+            [(f"cd src && head -n {10 * (n + 1)} 0", "/repo") for n in range(3)],
+            [(f"cat 0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"cat reports/0.txt|head -{10 * (n + 1)}", "/repo") for n in range(3)],
+            [(f"cat <0|head -n {10 * (n + 1)}", "/repo") for n in range(3)],
+            # An output redirection does not end the read: its limit still collapses.
+            [(f"tail -n {10 * (n + 1)} 0 2>&1|less", "/repo") for n in range(3)],
+            # A process substitution is a command of its own: its limit is no operand.
+            [(f"grep Headroom <(head -n {10 * (n + 1)} README.md)", "/repo") for n in range(3)],
+            [
+                (f"grep ERROR <(head -n {10 * (n + 1)} base.log) logs/2026-12-01.log", "/repo")
+                for n in range(3)
+            ],
+            [(f"case $1 in tail) tail -n {10 * (n + 1)} 0;; esac", "/repo") for n in range(3)],
+            [(f"tail -n {10 * (n + 1)} 0 2>/dev/null", "/repo") for n in range(3)],
+            # Only an ASCII number that fits a descriptor joins its redirection;
+            # a larger one, or other digits, is the file, spaced or not.
+            [
+                (f"tail -n {10 * (n + 1)} 202601020000{' ' * (n % 2)}>/dev/null", "/repo")
+                for n in range(3)
+            ],
+            [
+                (f"tail -n {10 * (n + 1)} \u0661{' ' * (n % 2)}>/dev/null", "/repo")
+                for n in range(3)
+            ],
+        ],
+        ids=[
+            "tail-limit",
+            "head-limit",
+            "git-log-limit",
+            "trailing-slash",
+            "numeric-name-tail-limit",
+            "growing-limit-before-end-of-options",
+            "growing-limit-on-a-numbered-file",
+            "limit-on-the-next-line",
+            "numeric-name-totalcount",
+            "grouped-short-options",
+            "grouped-short-options-tail",
+            "more-long-lines",
+            "nl-long-option",
+            "grep-max-count",
+            "rg-context",
+            "tail-limit-behind-sudo",
+            "head-limit-after-cd",
+            "unspaced-pipe-to-growing-head",
+            "unspaced-pipe-to-growing-head-dash",
+            "input-redirection-to-growing-head",
+            "growing-limit-before-redirection",
+            "growing-limit-in-process-substitution",
+            "growing-limit-in-substitution-before-outer-files",
+            "growing-limit-in-a-case-arm",
+            "growing-limit-with-stderr-redirected",
+            "oversized-number-against-a-redirection-is-a-file",
+            "non-ascii-digit-against-a-redirection-is-a-file",
+        ],
+    )
+    def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
+        calls = self._shell(commands)
+        [loop] = detect_loops([SessionData(session_id="s", tool_calls=calls)])
+        assert loop.count == 3
+        # The workdir groups calls but stays out of the signature recommendations match.
+        assert "\x00" not in loop.signature
+
+    def test_signature_keeps_file_numbers_and_collapses_bare_ones(self):
+        [call] = self._shell([("sed -n 12p reports/0.txt && sleep 3", "/repo")])
+        assert _canonical_signature(call) == "bash::sed p reports/0.txt && sleep n"
+
+    @pytest.mark.parametrize(
+        "commands",
+        [
+            [(f"jq '.items[:{10 * (n + 1)}]' reports.json", "/repo") for n in range(3)],
+            [(f"(Get-Content reports.txt)[0..{100 * (n + 1) - 1}]", "C:\\repo") for n in range(3)],
+        ],
+        ids=["jq-slice", "powershell-index"],
+    )
+    def test_growing_inline_slices_of_one_file_are_one_loop(self, commands):
+        [loop] = self._loops(commands)
+        assert loop.count == 3
+
+    @pytest.mark.parametrize(
+        ("command", "workdirs"),
+        [
+            ("cat /repo/notes.txt", ("/repo", "/repo/src", "/repo/tests")),
+            ("tail -n 20 /var/log/app.log", ("/repo", "/tmp", "/srv")),
+            ("head -qn 10 /etc/hosts", ("/repo", "/tmp", "/srv")),
+            # `-s` consumes `--` as its separator, so `-ba` is still an option.
+            ("nl -s -- -ba /etc/hosts", ("/repo", "/tmp", "/srv")),
+            ("Get-Content C:\\repo\\notes.txt", ("C:\\repo", "C:\\repo\\src", "D:\\")),
+            # From the drive root, one drive is one file wherever on it the call ran.
+            ("Get-Content /notes.txt", ("C:\\repo", "C:\\repo\\src", "c:\\tmp")),
+            ("Get-Content \\notes.txt", ("C:\\repo", "C:\\repo\\src", "c:\\tmp")),
+        ],
+    )
+    def test_a_read_of_absolute_paths_groups_across_directories(self, command, workdirs):
+        [loop] = self._loops([(command, workdir) for workdir in workdirs])
+        assert loop.count == 3
+
+    @pytest.mark.parametrize(
+        "command",
+        ["Get-Content /notes.txt", "Get-Content \\notes.txt", "cat /a.txt C:\\b.txt"],
+    )
+    def test_a_windows_read_from_the_drive_root_keeps_the_drive(self, command):
+        commands = [(command, w) for w in ("C:\\repo", "D:\\repo", "E:\\repo")]
+        assert self._loops(commands, cwd="C:\\repo") == []
+
+    def test_stderr_and_a_file_named_2_are_not_one_loop(self):
+        # `2>/dev/null` hides stderr; `2 >/dev/null` reads a second file named 2.
+        commands = ["cat file 2>/dev/null", "cat file 2 >/dev/null", "cat file 2>/dev/null"]
+        assert self._loops([(command, "/repo") for command in commands]) == []
+
+    def test_a_slash_workdir_in_a_windows_session_is_on_the_session_drive(self):
+        workdirs = ("/repo", "C:\\repo", "C:\\repo\\src")
+        commands = [("Get-Content /notes.txt", w) for w in workdirs]
+        [loop] = self._loops(commands, cwd="C:\\repo")
+        assert loop.count == 3
+
+    def test_an_escaped_posix_path_is_relative_to_its_directory(self):
+        # `\[` escapes the bracket: each directory has its own `[slug]/page.tsx`.
+        workdirs = ("/repo/app/blog", "/repo/app/news", "/repo/app/docs")
+        commands = [("cat \\[slug\\]/page.tsx", w) for w in workdirs]
+        assert self._loops(commands, cwd="/repo") == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # Each call reads /fixed and a different file named 0 in its own directory.
+            "cat /fixed 0",
+            # A real `--`: `-ba` is a relative file in each directory.
+            "head -- -ba /etc/hosts",
+            # `-bn` is `-b n` (nl): README.md is a file, relative to each directory.
+            "nl -bn README.md /repo/common.txt",
+        ],
+    )
+    def test_a_relative_operand_beside_an_absolute_one_keeps_the_directory(self, command):
+        commands = [(command, w) for w in ("/a", "/b", "/c")]
+        assert self._loops(commands, cwd="/repo") == []
+
+    def test_a_relative_read_from_different_directories_is_not_one_loop(self):
+        commands = [("cat notes.txt", w) for w in ("/repo", "/repo/src", "/repo/tests")]
+        assert self._loops(commands, cwd="/repo") == []
+
+    @pytest.mark.parametrize(
+        ("cwd", "workdirs"),
+        [
+            ("/repo", (None, "/repo", ".")),
+            ("/repo", ("/repo/", "./", "/repo/src/..")),
+            ("C:\\Repo", (None, "c:\\repo", "C:\\Repo\\")),
+            ("/repo", ("src", "/repo/src", "./src")),
+        ],
+        ids=["omitted-absolute-dot", "spellings", "windows-case", "relative-subdir"],
+    )
+    def test_spellings_of_one_directory_are_one_loop(self, cwd, workdirs):
+        [loop] = self._loops([("cat notes.txt", w) for w in workdirs], cwd=cwd)
+        assert loop.count == 3

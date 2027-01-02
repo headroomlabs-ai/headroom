@@ -183,7 +183,7 @@ def simulate_codex_maturation(root: Path) -> MaturationSimReport:
     same read-maturation policy from Codex traffic instead of returning an
     all-zero Claude-only simulation.
     """
-    from headroom.audit.codex import classify_command
+    from headroom.audit.codex import classify_command, shell_call_command
 
     r = MaturationSimReport()
     next_touch_gaps: list[int] = []
@@ -204,15 +204,9 @@ def simulate_codex_maturation(root: Path) -> MaturationSimReport:
                         continue
                     pl = line.get("payload") or {}
                     t = pl.get("type")
-                    if t == "function_call" and pl.get("name") == "exec_command":
+                    if (shell := shell_call_command(pl)) is not None:
                         turn += 1
-                        try:
-                            args = json.loads(pl.get("arguments", "{}"))
-                        except (json.JSONDecodeError, TypeError):
-                            args = {}
-                        cat, fpath, partial = classify_command(
-                            args.get("cmd", ""), args.get("workdir", "")
-                        )
+                        cat, fpath, partial = classify_command(*shell)
                         pending[pl.get("call_id", "")] = (cat, fpath, partial, turn)
                         if cat == "read" and fpath:
                             r.read_calls += 1

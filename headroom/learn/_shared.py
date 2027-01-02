@@ -139,6 +139,7 @@ _TOOL_NAME_MAP: dict[str, str] = {
     "run_shell_command": "Bash",
     "execute_command": "Bash",
     "exec_command": "Bash",
+    "shell_command": "Bash",  # Codex: {"command": "...", "workdir": "..."}
     "terminal": "Bash",
     "run_command": "Bash",
     "run_terminal_command": "Bash",
