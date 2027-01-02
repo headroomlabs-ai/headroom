@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
+import random
 
 import pytest
 
@@ -287,3 +290,58 @@ def test_slash_only_chunks_at_nonstandard_width_still_elided():
 def test_long_encoded_chunks_still_elided():
     line = " ".join(["ABc/DEF2" * 64] * 6)
     assert elide_dense_lines(line)[1] == 1
+
+
+def _wide_csv() -> str:
+    rng = random.Random(37)
+    rows = [["station"] + [f"sensor_{j}" for j in range(56)]]
+    rows += [[f"S{i}"] + [str(rng.randrange(100000, 999999)) for _ in range(56)] for i in range(10)]
+    rows[5][28] = "OUT_OF_RANGE"
+    return "\n".join(",".join(row) for row in rows)
+
+
+@pytest.mark.parametrize("wrap", ["{}", "Output:\n{}", "```csv\n{}\n```"])
+def test_wide_csv_rows_are_kept_through_the_router(wrap):
+    data = wrap.format(_wide_csv())
+    out = ContentRouter(ContentRouterConfig()).compress(data, context="tool_result").compressed
+    assert out == data
+
+
+def test_comma_heavy_minified_code_is_still_elided():
+    line = MINIFIED_JS.replace(";", ",").replace("=", ":")
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_long_quoted_field_in_a_wide_row_is_still_elided():
+    line = 'a,b,c,d,e,f,g,"' + "A" * 4096 + '"'
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_long_quoted_asset_in_minified_js_is_still_elided():
+    line = 'f(1,2,3,4,5,6,7,"data:image/png;base64,' + "A" * 4096 + '")'
+    assert elide_dense_lines(line)[1] == 1
+
+
+def test_wide_csv_keeps_embedded_commas_and_doubled_quotes():
+    cells = ['"x, ""y"", z"' if j % 7 == 0 else f"{j:06d}" for j in range(57)]
+    text = "\n".join(",".join(cells) for _ in range(10))
+    assert elide_dense_lines(text) == (text, 0)
+
+
+def test_wide_csv_with_multiline_quoted_last_cell_is_kept():
+    cells = [f"{j:06d}" for j in range(56)]
+    text = "\n".join(",".join(cells) + ',"Check\nsensor"' for _ in range(10))
+    assert elide_dense_lines(text) == (text, 0)
+
+
+def test_wide_csv_with_multiline_quoted_middle_cell_is_kept():
+    rng = random.Random(1)
+    rows = []
+    for _ in range(10):
+        row = [str(rng.randrange(100000, 999999)) for _ in range(57)]
+        row[5], row[28] = "Check\nsensor", "OUT_OF_RANGE"
+        rows.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    text = "Output:\n" + buf.getvalue()
+    assert elide_dense_lines(text) == (text, 0)

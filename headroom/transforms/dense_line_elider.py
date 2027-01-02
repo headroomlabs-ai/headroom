@@ -41,6 +41,55 @@ TAIL_CHARS = 80
 # Require path punctuation so space-separated chunks of an encoding still qualify
 # for elision. A source reference can include a git ref and a line range.
 _PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
+# A wide CSV row has many short cells and none of the syntax that minified code,
+# markup or key=value dumps carry.
+MIN_CSV_CELLS = 8
+_CODE_SYNTAX = frozenset("{}()[]<>;=")
+
+
+def _is_csv_row(line: str) -> bool:
+    """One pass, constant memory; a quoted field counts at its original width."""
+    cells = 1
+    width = 0
+    quoted = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        i += 1
+        width += 1
+        if width >= MIN_LINE_CHARS:
+            return False
+        if quoted:
+            if ch == '"':
+                if line[i : i + 1] == '"':
+                    i += 1
+                    width += 1
+                else:
+                    quoted = False
+        elif ch == '"':
+            quoted = True
+        elif ch == ",":
+            cells += 1
+            width = 0
+        elif ch in _CODE_SYNTAX:
+            return False
+    return cells >= MIN_CSV_CELLS
+
+
+def _csv_line_indices(lines: list[str]) -> set[int]:
+    """Lines of CSV records, where a quoted field may span physical lines."""
+    kept: set[int] = set()
+    i = 0
+    while i < len(lines):
+        end = i
+        open_quote = lines[i].count('"') & 1
+        while open_quote and end + 1 < len(lines):
+            end += 1
+            open_quote ^= lines[end].count('"') & 1
+        if _is_csv_row("\n".join(lines[i : end + 1])):
+            kept.update(range(i, end + 1))
+        i = end + 1
+    return kept
 
 
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
@@ -125,12 +174,16 @@ def elide_dense_lines(text: str) -> tuple[str, int]:
     if len(text) < MIN_LINE_CHARS:
         return text, 0
     lines = text.split("\n")
-    if sum(len(line) for line in lines if is_dense_line(line)) < MIN_DENSE_TOTAL_CHARS:
+    dense = {i for i, line in enumerate(lines) if is_dense_line(line)}
+    if sum(len(lines[i]) for i in dense) < MIN_DENSE_TOTAL_CHARS:
+        return text, 0
+    dense -= _csv_line_indices(lines)
+    if sum(len(lines[i]) for i in dense) < MIN_DENSE_TOTAL_CHARS:
         return text, 0
     out: list[str] = []
     n_elided = 0
-    for line in lines:
-        if is_dense_line(line):
+    for i, line in enumerate(lines):
+        if i in dense:
             omitted = len(line) - HEAD_CHARS - TAIL_CHARS
             out.append(
                 f"{line[:HEAD_CHARS]} ...[{omitted} chars of dense "
