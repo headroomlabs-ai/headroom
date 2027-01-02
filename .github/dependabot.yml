@@ -17,7 +17,7 @@ updates:
     schedule:
       interval: weekly
     commit-message:
-      prefix: "docker"
+      prefix: "deps"
     groups:
       docker-minor-patch:
         update-types:
