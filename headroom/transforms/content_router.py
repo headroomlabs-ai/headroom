@@ -2543,8 +2543,10 @@ def content_cache_key(
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
 # "json-text-fold": long text inside JSON goes through the exact folds.
+# "search-keeps-small": a search drops matches only when that removes enough.
 _ROUTING_POLICY_REVISION = (
-    "code-never-kompress,whole-clocks,csv-schema-v3,split-beats-fold,rust-lossless,json-text-fold"
+    "code-never-kompress,whole-clocks,csv-schema-v3,split-beats-fold,rust-lossless,"
+    "json-text-fold,search-keeps-small"
 )
 
 
@@ -7010,9 +7012,15 @@ class ContentRouter(Transform):
         """Get SearchCompressor (lazy load)."""
         if self._search_compressor is None:
             try:
-                from .search_compressor import SearchCompressor, SearchCompressorConfig
+                from .search_compressor import (
+                    MIN_DROPPED_BYTES,
+                    SearchCompressor,
+                    SearchCompressorConfig,
+                )
 
-                cfg = self.config.search_compressor or SearchCompressorConfig()
+                cfg = self.config.search_compressor or SearchCompressorConfig(
+                    min_dropped_bytes=MIN_DROPPED_BYTES
+                )
                 cfg = replace(
                     cfg,
                     group_by_file=self.config.search_group_by_file,

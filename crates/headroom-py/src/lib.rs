@@ -1214,6 +1214,7 @@ impl PySearchCompressorConfig {
         min_matches_for_ccr = 10,
         min_compression_ratio_for_ccr = 0.8,
         group_by_file = false,
+        min_dropped_bytes = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1228,6 +1229,7 @@ impl PySearchCompressorConfig {
         min_matches_for_ccr: usize,
         min_compression_ratio_for_ccr: f64,
         group_by_file: bool,
+        min_dropped_bytes: usize,
     ) -> Self {
         Self {
             inner: RustSearchConfig {
@@ -1242,6 +1244,7 @@ impl PySearchCompressorConfig {
                 min_matches_for_ccr,
                 min_compression_ratio_for_ccr,
                 group_by_file,
+                min_dropped_bytes,
             },
         }
     }

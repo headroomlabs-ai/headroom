@@ -205,6 +205,10 @@ pub struct SearchCompressorConfig {
     /// Default `false` (classic `file:line:content`) for parity; the
     /// proxy enables it in token mode.
     pub group_by_file: bool,
+    /// Drop matches only when that removes at least this many bytes of
+    /// them; otherwise the text is left alone. Default 0 (always drop);
+    /// the proxy uses [`MIN_DROPPED_BYTES`].
+    pub min_dropped_bytes: usize,
 }
 
 impl Default for SearchCompressorConfig {
@@ -221,6 +225,7 @@ impl Default for SearchCompressorConfig {
             min_matches_for_ccr: 10,
             min_compression_ratio_for_ccr: 0.8,
             group_by_file: false,
+            min_dropped_bytes: 0,
         }
     }
 }
@@ -355,19 +360,7 @@ impl SearchCompressor {
         let mixed = other_lines * MAX_OTHER_LINE_SHARE > stats.lines_scanned - separators;
 
         if mixed || (parsed.is_empty() && stats.lines_oversized == 0) {
-            return (
-                SearchCompressionResult {
-                    compressed: content.to_string(),
-                    original: content.to_string(),
-                    original_match_count: 0,
-                    compressed_match_count: 0,
-                    files_affected: 0,
-                    compression_ratio: 1.0,
-                    cache_key: None,
-                    summaries: BTreeMap::new(),
-                },
-                stats,
-            );
+            return (unchanged(content, 0, 0), stats);
         }
 
         let parsed_empty = parsed.is_empty();
@@ -378,6 +371,11 @@ impl SearchCompressor {
         self.score_matches(&mut scored, context);
 
         let selected = self.select_matches(&scored, bias, &mut stats);
+        let dropped_bytes = match_bytes(&scored).saturating_sub(match_bytes(&selected));
+        let drops = dropped_bytes > 0 || other_lines > 0;
+        if drops && stats.lines_oversized == 0 && dropped_bytes < self.config.min_dropped_bytes {
+            return (unchanged(content, original_count, scored.len()), stats);
+        }
 
         let (compressed_body, summaries) = self.format_output(&selected, &scored);
         let compressed_count: usize = selected.values().map(|fm| fm.matches.len()).sum();
@@ -699,6 +697,28 @@ impl SearchCompressor {
     }
 }
 
+fn match_bytes(files: &BTreeMap<String, FileMatches>) -> usize {
+    files
+        .values()
+        .flat_map(|fm| &fm.matches)
+        .map(|m| m.content.len())
+        .sum()
+}
+
+/// The result for text that is left as it is.
+fn unchanged(content: &str, matches: usize, files: usize) -> SearchCompressionResult {
+    SearchCompressionResult {
+        compressed: content.to_string(),
+        original: content.to_string(),
+        original_match_count: matches,
+        compressed_match_count: matches,
+        files_affected: files,
+        compression_ratio: 1.0,
+        cache_key: None,
+        summaries: BTreeMap::new(),
+    }
+}
+
 // ─── Parser ─────────────────────────────────────────────────────────────
 
 /// Parse one grep/ripgrep-style line into `(file, line_number, content)`.
@@ -836,6 +856,12 @@ enum ScanTier {
     Dash,
     Permissive,
 }
+
+/// The [`SearchCompressorConfig::min_dropped_bytes`] the proxy uses. On
+/// recorded coding sessions 6 of 15 searches with dropped matches needed one
+/// of them later. Fetching them back is another model call, about 20K tokens,
+/// so dropping less than this costs more than it saves.
+pub const MIN_DROPPED_BYTES: usize = 10_000;
 
 /// Text is left alone when more than one line in this many is not a match.
 const MAX_OTHER_LINE_SHARE: usize = 10;
@@ -1449,6 +1475,25 @@ mod tests {
         let c = SearchCompressor::new(SearchCompressorConfig::default());
         let (r, _) = c.compress_with_store(&text, "", 1.0, Some(&store));
         assert!(r.compressed.len() < text.len() / 2, "{}", r.compressed);
+    }
+
+    #[test]
+    fn matches_are_dropped_only_when_that_removes_enough() {
+        let c = SearchCompressor::new(SearchCompressorConfig {
+            min_dropped_bytes: 10_000,
+            ..SearchCompressorConfig::default()
+        });
+        let search = |rows: usize| -> String {
+            (0..rows)
+                .map(|i| format!("src/a.py:{}:    total = compute_total(order_{i})\n", i + 1))
+                .collect()
+        };
+        let store = InMemoryCcrStore::new();
+        for (rows, drops) in [(100, false), (2000, true)] {
+            let text = search(rows);
+            let (r, _) = c.compress_with_store(&text, "", 1.0, Some(&store));
+            assert_eq!(r.compressed != text, drops, "{rows} rows");
+        }
     }
 
     #[test]

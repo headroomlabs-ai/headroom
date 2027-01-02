@@ -73,6 +73,11 @@ class FileMatches:
         return self.matches[-1] if self.matches else None
 
 
+#: The router's ``min_dropped_bytes``. Same value, and the reason for it, as
+#: ``MIN_DROPPED_BYTES`` in ``search_compressor.rs``.
+MIN_DROPPED_BYTES = 10_000
+
+
 @dataclass
 class SearchCompressorConfig:
     """Configuration for search result compression."""
@@ -91,6 +96,9 @@ class SearchCompressorConfig:
     # Default False (classic `file:line:content`); the proxy enables it
     # in token mode.
     group_by_file: bool = False
+    # Drop matches only when that removes at least this many bytes of them;
+    # otherwise the text is left alone. The router uses ``MIN_DROPPED_BYTES``.
+    min_dropped_bytes: int = 0
 
 
 @dataclass
@@ -158,6 +166,7 @@ class SearchCompressor:
                     min_matches_for_ccr=cfg.min_matches_for_ccr,
                     min_compression_ratio_for_ccr=1.0,
                     group_by_file=group_by_file,
+                    min_dropped_bytes=cfg.min_dropped_bytes,
                 )
             )
 
