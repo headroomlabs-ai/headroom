@@ -294,6 +294,23 @@ static LOG_STRUCTURE_EXTRA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .unwrap(),
         // pytest failure lines, shown beside the test's source
         Regex::new(r"^[E>] {3,}\S").unwrap(),
+        // Traceback, panic and stack-frame lines that Python's `_LOG_PATTERNS`
+        // has and `LOG_PATTERNS` lacks. They only guard here, so the log
+        // score above is unchanged.
+        Regex::new(r"^\w*(Error|Exception):").unwrap(), // Python exception final line
+        Regex::new(r"^\s*at\s+[\w.$/]+\(").unwrap(),    // JPMS module frames
+        Regex::new(r"^\s*at async \S").unwrap(),        // Node async frame
+        Regex::new(r"^(panic|fatal error): ").unwrap(),  // Go panic opener
+        Regex::new(r"^goroutine \d+ \[").unwrap(),
+        Regex::new(r"^\t\S+\.go:\d+ \+0x").unwrap(),
+        Regex::new(r"^thread '[^']*' panicked at").unwrap(), // Rust panic
+        Regex::new(r"^stack backtrace:").unwrap(),
+        Regex::new(r"^\s+\d+: \S").unwrap(),
+        Regex::new(r"^\s+at \S+:\d+:\d+$").unwrap(),
+        Regex::new(r"^Unhandled exception\.").unwrap(), // .NET
+        Regex::new(r"^\s*at .+\) in .+:line \d+").unwrap(),
+        Regex::new(r"^Caused by: ").unwrap(), // Java
+        Regex::new(r"^\s*\.\.\. \d+ more$").unwrap(),
     ]
 });
 
@@ -961,7 +978,16 @@ E       settings.LoadError: error in 1.json
         .repeat(5);
         let bare_levels = "ERROR: step failed\nimport batch done\n".repeat(15);
         let rustc = "error[E0432]: unresolved import `a::b`\nuse a::b;\n    ^^^^\n".repeat(6);
-        for log in [pytest, bare_levels, rustc] {
+        // `python -m compileall -q` on files whose `def` line lacks its colon.
+        let compileall = "*** Error compiling 'pkg/a.py'...
+  File \"pkg/a.py\", line 4
+    def load(path)
+                  ^
+SyntaxError: expected ':'
+
+"
+        .repeat(6);
+        for log in [pytest, bare_levels, rustc, compileall] {
             // Only a guard while the code check would also accept the sample.
             assert!(try_detect_code(&log).unwrap().confidence >= 0.5);
             assert_eq!(

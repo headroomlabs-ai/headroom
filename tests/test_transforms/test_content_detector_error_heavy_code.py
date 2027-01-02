@@ -131,6 +131,18 @@ use settings::load{i};
     for i in range(6)
 )
 
+# ``python -m compileall -q`` on files whose ``def`` line lacks its colon.
+_COMPILEALL = "".join(
+    f"""*** Error compiling 'pkg/m{i}.py'...
+  File "pkg/m{i}.py", line 4
+    def load_{i}(path)
+                    ^
+SyntaxError: expected ':'
+
+"""
+    for i in range(6)
+)
+
 
 @pytest.mark.parametrize("code", [_PYTHON, _TYPESCRIPT], ids=["python", "typescript"])
 def test_error_heavy_source_is_code(code: str) -> None:
@@ -142,14 +154,22 @@ def test_error_heavy_source_is_code(code: str) -> None:
 
 @pytest.mark.parametrize(
     "log",
-    [_PYTEST, _PYTEST_FRAGMENT, _TRACEBACK, _TIMESTAMPED, _BARE_LEVELS, _RUSTC],
-    ids=["pytest", "pytest-fragment", "traceback", "timestamped", "bare-levels", "rustc"],
+    [_PYTEST, _PYTEST_FRAGMENT, _TRACEBACK, _TIMESTAMPED, _BARE_LEVELS, _RUSTC, _COMPILEALL],
+    ids=[
+        "pytest",
+        "pytest-fragment",
+        "traceback",
+        "timestamped",
+        "bare-levels",
+        "rustc",
+        "compileall",
+    ],
 )
 def test_logs_that_quote_code_stay_logs(log: str) -> None:
     assert detect_content_type(log).content_type is ContentType.BUILD_OUTPUT
 
 
-@pytest.mark.parametrize("log", [_PYTEST_FRAGMENT, _BARE_LEVELS, _RUSTC])
+@pytest.mark.parametrize("log", [_PYTEST_FRAGMENT, _BARE_LEVELS, _RUSTC, _COMPILEALL])
 def test_log_samples_also_satisfy_the_code_check(log: str) -> None:
     """These samples guard the log shapes only while the code check accepts them."""
     code = _try_detect_code(log)
