@@ -62,7 +62,7 @@ RUN /opt/python/cp311-cp311/bin/pip install --require-hashes --only-binary :all:
 # `import headroom._core` fails at runtime. Trixie's glibc 2.41 does.
 #
 # Node 24.22.2 from the official multi-platform image; no NodeSource setup script.
-FROM node:24-bookworm-slim@sha256:01d566e8d94d8c619591d78652babfccd3c6992a3dffa9ed5ab39e11cf6c70e9 AS wrap-node
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS wrap-node
 
 # We need Python 3.11 here (aider-chat==0.86.2 requires Python <3.12).
 # Trixie's default `python3` is 3.13 — too new for aider. python:3.11-slim
