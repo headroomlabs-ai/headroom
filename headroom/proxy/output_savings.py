@@ -853,7 +853,7 @@ class SavingsRecorder:
         return True
 
     def estimate_request_savings(self, labels: Any, output_tokens: int) -> int:
-        """Per-request output tokens saved, for the savings rollup.
+        """Legacy point estimate of per-request output tokens saved.
 
         For a treatment request, the synthetic-control estimate
         ``baseline_mean(stratum) - output_tokens``; 0 for control, unknown
@@ -866,20 +866,24 @@ class SavingsRecorder:
         rule governs the tier-1 estimate in :meth:`estimate`, which sums signed
         deltas (``total_saved += n * (mu - acc.mean)``) precisely so that
         chattier-than-baseline turns pull the headline down. This method feeds
-        something else: the per-request savings rollup on ``RequestOutcome``,
-        which flows to Prometheus and the savings ledger. Those are
-        accumulate-only surfaces — both consumers floor it again
-        (``savings_tracker`` at the ``estimate_request_savings_usd`` and
-        ``record_request`` boundaries), and ``prometheus_metrics`` clamps a
-        negative ``tokens_saved`` with an "artifact" log for the same reason.
-        Keeping the floor here makes that boundary explicit rather than
-        relying on every downstream caller to reapply it."""
-        for label in labels or ():
-            parsed = parse_stratum_label(str(label))
+        something else: a nonnegative per-request estimate. The production
+        ``RequestOutcome`` funnel uses :meth:`request_savings_range` instead;
+        this helper retains its point-estimate API for existing callers.
+        """
+        label_strings = tuple(str(label) for label in labels or ())
+        for label in label_strings:
+            parsed = parse_stratum_label(label)
             if parsed is None:
                 continue
             arm, key = parsed
             if arm != "treatment":
+                return 0
+            # The stratum label is attached before shaping is attempted; only
+            # the ``output_shaper:verbosity:*`` label proves the request was
+            # actually shaped (the same proof ``record_from_labels`` requires).
+            # Without it a treatment request was left unshaped, so it booked
+            # nothing and must not be credited the baseline as saved (#4171).
+            if not any(lbl.startswith(_SHAPED_LABEL_PREFIX) for lbl in label_strings):
                 return 0
             with self._lock:
                 mean, _var, n = self._ledger.baseline.lookup(key)
