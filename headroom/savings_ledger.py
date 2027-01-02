@@ -36,6 +36,13 @@ disk, so a future basis change can re-derive the whole ledger.
 v1 events still read: they report their stored list dollar as both figures and
 carry ``basis="list"``, so a mixed ledger stays legible rather than silently
 blending two meanings.
+
+Schema v3 adds the harness session id (``session``, from
+``x-claude-code-session-id`` or ``x-headroom-session-id``) so the ledger can
+answer "what did this agent run save" without joining on timestamps. The field
+is omitted when no session id was available, which is what every v1/v2 event is;
+readers treat absence as "unattributed", never as a distinct key to aggregate
+under.
 """
 
 from __future__ import annotations
@@ -49,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom import paths as _paths
+from headroom.fileperms import open_owner_only, restrict_fd_to_owner
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 
 # Reuse the proxy tracker's pricing + normalization so MCP and proxy events
@@ -59,6 +67,7 @@ from headroom.proxy.savings_tracker import (
     _parse_timestamp,
     sanitize_project_name,
 )
+from headroom.proxy.session_policy import sanitize_session_id
 
 # fcntl is Unix-only; on Windows we skip locking (append is still best-effort).
 fcntl: Any | None = None
@@ -90,7 +99,7 @@ def _warn_append_failure(target: Path, exc: BaseException) -> None:
         logger.debug("savings ledger: append to %s failed: %s", target, describe_exception(exc))
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UNKNOWN = "unknown"
 
 #: Basis recorded on a v1 event read back today: list-priced, mix unknown and
@@ -340,6 +349,10 @@ def record_savings_event(
     provider: Any = None,
     new_input_tokens: int | None = None,
     deferred_tokens: int = 0,
+    # v3: harness session id. Optional. Omitted (not blank, not "unknown") when
+    # unavailable, so the line matches what a v2 writer produced on the same
+    # request.
+    session: Any = None,
 ) -> bool:
     """Append one savings event to the durable ledger. Never raises.
 
@@ -401,6 +414,12 @@ def record_savings_event(
         "source": str(source or UNKNOWN),
         "pid": os.getpid(),
     }
+    # v3 session attribution. Sanitized to None when unusable and then omitted:
+    # absence is the "unattributed" marker, and a sentinel id would invent a
+    # bucket every older event also lands in.
+    session_label = sanitize_session_id(session)
+    if session_label is not None:
+        event["session"] = session_label
     if new_input_tokens is not None:
         try:
             event["new_input"] = max(int(new_input_tokens), 0)
@@ -474,7 +493,7 @@ def record_savings_event(
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event, separators=(",", ":")) + "\n"
-        with open(target, "a", encoding="utf-8") as handle:
+        with open_owner_only(target, "a", encoding="utf-8") as handle:
             if _HAS_FCNTL and fcntl is not None:
                 fcntl.flock(handle, fcntl.LOCK_EX)
             try:
@@ -806,7 +825,27 @@ def _maybe_compact(target: Path) -> None:
     now = _utc_now()
     cutoff = now - timedelta(days=DEFAULT_RETENTION_DAYS)
     try:
-        with open(target, "r+", encoding="utf-8") as handle:
+        if hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+            fd = os.open(target, flags)
+            try:
+                restrict_fd_to_owner(fd)
+                handle = open(fd, "r+", encoding="utf-8", closefd=True)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    # open() may already have taken and closed fd on failure.
+                    pass
+                raise
+        else:
+            handle = open(target, "r+", encoding="utf-8")
+            try:
+                restrict_fd_to_owner(handle.fileno())
+            except BaseException:
+                handle.close()
+                raise
+        with handle:
             if _HAS_FCNTL and fcntl is not None:
                 fcntl.flock(handle, fcntl.LOCK_EX)
             try:

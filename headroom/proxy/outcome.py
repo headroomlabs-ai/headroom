@@ -100,14 +100,12 @@ class RequestOutcome:
     # unique request id, while operators still need every line from the socket
     # under one greppable session prefix.
     perf_request_id: str | None = None
-    # Optional so the 18 existing emit sites need no change: a handler that has
-    # no provider count (or whose optimized_tokens is already provider-scaled)
-    # leaves it 0 and billing falls back to optimized_tokens, exactly as before.
+    # Optional so the 18 existing emit sites need no change: a handler that has no provider count (or whose optimized_tokens is already provider-scaled) leaves it 0 and billing falls back to optimized_tokens, exactly as before.
     provider_input_tokens: int = 0
-    # True when the provider reported an input count, even 0. An explicit 0 is
-    # then billed as 0 instead of falling back to ``optimized_tokens``; the
-    # fallback is for a count the provider omitted.
+    # True when the provider reported an input count, even 0. An explicit 0 is then billed as 0 instead of falling back to ``optimized_tokens``; the fallback is for a count the provider omitted.
     provider_input_reported: bool = False
+    # Complete local forwarded input tokens (messages, system prompt and non-deferred tool schemas) on the same local tokenizer as tokens_saved, captured before any provider-usage substitution. None keeps per-session savings_percent_basis on "estimated".
+    session_local_input_tokens: int | None = None
 
     # ── Cache (provider-agnostic; unused fields stay 0) ───────────────
     # Anthropic populates all five (read + write + 5m + 1h + uncached).
@@ -383,6 +381,7 @@ class RequestOutcome:
         conversation_tokens_saved: int | None = None,
         conversation_baseline_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
+        session_local_input_tokens: int | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
@@ -455,6 +454,7 @@ class RequestOutcome:
             original_tokens=original_tokens,
             optimized_tokens=optimized_tokens,
             provider_input_tokens=max(int(provider_input_tokens or 0), 0),
+            session_local_input_tokens=session_local_input_tokens,
             output_tokens=output_tokens,
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
@@ -676,6 +676,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         public_tags,
         timings_from_tags,
     )
+    from headroom.proxy.session_policy import get_current_session, session_from_tags
     from headroom.telemetry.session import record_outcome
 
     stop_if_withdrawn()
@@ -794,6 +795,11 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Project attribution: explicit outcome field wins, else the value the
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
+
+    # Session attribution: explicit internal tag wins, else the value the HTTP
+    # middleware / WS accept captured from ``x-claude-code-session-id`` or
+    # ``x-headroom-session-id``. No fallback and no fabricated key.
+    session_id = session_from_tags(outcome.tags) or get_current_session()
 
     # Savings that are new to this conversation: the part of this request's
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
@@ -939,9 +945,11 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         output_tokens_saved=output_tokens_saved_est,
         output_tokens_saved_high=output_tokens_saved_high_est,
         project=project,
+        session_id=session_id,
         client=outcome.client,
         tool_search_saved=tool_search_saved,
         local_input_tokens=outcome.optimized_tokens,
+        session_local_input_tokens=outcome.session_local_input_tokens,
         savings_attribution=savings_breakdown,
         # Already handed to the cost tracker below; the metrics path needs it
         # too now that it prices savings cache-aware. An inferred write is the

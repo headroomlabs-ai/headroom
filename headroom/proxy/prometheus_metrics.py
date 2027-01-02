@@ -984,6 +984,9 @@ class PrometheusMetrics:
         # High end of a modelled output-savings range; None means "same as low".
         output_tokens_saved_high: int | None = None,
         project: str | None = None,
+        # Harness session id for per-session savings attribution; rides the same
+        # record path as ``project`` (see headroom.proxy.session_policy).
+        session_id: str | None = None,
         client: str | None = None,
         tool_search_saved: int = 0,
         # The share of ``tokens_saved`` an earlier turn of the conversation
@@ -991,6 +994,7 @@ class PrometheusMetrics:
         # cached prefix, and kept out of the new-input rate.
         replayed_tokens_saved: int = 0,
         local_input_tokens: int | None = None,
+        session_local_input_tokens: int | None = None,
         savings_attribution: list[dict[str, Any]] | None = None,
         # True when ``cache_write_tokens`` was DERIVED by a handler rather than
         # billed by the provider (OpenAI exposes no write counter). Such a
@@ -1262,6 +1266,7 @@ class PrometheusMetrics:
             self.savings_tracker.record_request(
                 model=model,
                 input_tokens=input_tokens,
+                local_input_tokens=session_local_input_tokens,
                 tokens_saved=tokens_saved,
                 # ``tokens_saved`` is message-only; deferral rides separately and
                 # the two are disjoint. This argument was the missing link: the
@@ -1274,6 +1279,7 @@ class PrometheusMetrics:
                 provider=provider,
                 agent=client,
                 project=project,
+                session_id=session_id,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 uncached_input_tokens=uncached_input_tokens,
@@ -1342,6 +1348,7 @@ class PrometheusMetrics:
                 model=model,
                 client=client or "proxy",
                 source="proxy",
+                session=session_id,
                 # The two layers, kept APART on disk. They price against
                 # different regions of the request (live zone vs cached prefix)
                 # and therefore at different rates, so a ledger that stores only
