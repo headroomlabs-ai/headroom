@@ -684,3 +684,71 @@ def test_ccr_backend_still_private_via_shared_primitive(tmp_path):
     p = tmp_path / "ccr_store.db"
     SQLiteBackend(p)
     assert _mode(p) == 0o600
+
+
+@pytest.mark.parametrize("authority", ["localhost", "LOCALHOST", "LocalHost"])
+def test_uri_authority_localhost_case_insensitive(tmp_path, authority):
+    db = tmp_path / "my state.db"
+    sqlite3.connect(db).close()
+    wal = tmp_path / "my state.db-wal"
+    wal.write_bytes(b"")
+    db.chmod(0o644)
+    wal.chmod(0o644)
+    uri = f"file://{authority}{tmp_path}/my%20state.db?mode=rw"
+    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == (
+        f"file://localhost{tmp_path}/my%20state.db?mode=rw"
+    )
+    conn = fileperms.connect_private_sqlite(uri, uri=True)
+    conn.execute("CREATE TABLE IF NOT EXISTS t(x)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+    assert _mode(db) == 0o600
+    assert _mode(wal) == 0o600
+
+
+@pytest.mark.parametrize("char", ["\t", "\n", "\r"])
+def test_uri_path_preserves_literal_whitespace(tmp_path, char):
+    char_db = tmp_path / f"a{char}b.db"
+    plain_db = tmp_path / "ab.db"
+    for db, marker in ((char_db, "char"), (plain_db, "plain")):
+        seed = sqlite3.connect(db)
+        seed.execute("CREATE TABLE t(x)")
+        seed.execute("INSERT INTO t VALUES (?)", (marker,))
+        seed.commit()
+        seed.close()
+    char_wal = tmp_path / f"a{char}b.db-wal"
+    plain_wal = tmp_path / "ab.db-wal"
+    char_wal.write_bytes(b"")
+    plain_wal.write_bytes(b"")
+    for p in (char_db, plain_db, char_wal, plain_wal):
+        p.chmod(0o644)
+    uri = f"file://LocalHost{char_db}?mode=rw"
+    assert fileperms._canonicalize_sqlite_uri(uri, uri=True) == f"file://localhost{char_db}?mode=rw"
+    conn = fileperms.connect_private_sqlite(uri, uri=True)
+    conn.execute("INSERT INTO t VALUES ('new')")
+    conn.commit()
+    conn.close()
+    assert _mode(char_db) == 0o600
+    assert _mode(char_wal) == 0o600
+    assert _mode(plain_db) == 0o644
+    assert _mode(plain_wal) == 0o644
+    char_conn = sqlite3.connect(char_db)
+    plain_conn = sqlite3.connect(plain_db)
+    try:
+        assert char_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
+            ("char",),
+            ("new",),
+        ]
+        assert plain_conn.execute("SELECT x FROM t ORDER BY rowid").fetchall() == [
+            ("plain",),
+        ]
+    finally:
+        char_conn.close()
+        plain_conn.close()
+
+
+def test_uri_authority_remote_rejected(monkeypatch):
+    monkeypatch.setattr(fileperms, "OWNER_ONLY_SUPPORTED", True)
+    with pytest.raises(PermissionError, match="remote authority"):
+        fileperms._sqlite_file_path("file://example.com/tmp/state.db", uri=True)

@@ -73,7 +73,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote
 
 #: Mode for every runtime file Headroom creates that may hold request content.
 OWNER_ONLY_MODE = 0o600
@@ -304,6 +304,29 @@ def _sqlite_always_uri() -> bool:
     return bool(options & {"USE_URI", "USE_URI=1"})
 
 
+def _canonicalize_sqlite_uri(path: str | os.PathLike[str], *, uri: bool) -> str:
+    """Canonicalize a recognized ``localhost`` SQLite URI authority to lowercase.
+
+    SQLite rejects mixed-case ``localhost`` authorities with
+    ``invalid uri authority``. Replaces only the literal authority slice after
+    ``file://`` so the suffix (including percent-escapes, query, fragment, and
+    characters such as literal tabs that ``urlsplit`` strips) is kept verbatim.
+    """
+    text = os.fspath(path)
+    if not (text.startswith("file://") and (uri or _sqlite_always_uri())):
+        return text
+    rest = text[len("file://") :]
+    end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < end:
+            end = idx
+    authority = rest[:end]
+    if authority.lower() == "localhost" and authority != "localhost":
+        return "file://localhost" + rest[end:]
+    return text
+
+
 def _sqlite_file_path(path: str | os.PathLike[str], *, uri: bool) -> str | None:
     """The file sqlite will create or open for *path*; ``None`` if there is none.
 
@@ -324,14 +347,16 @@ def _sqlite_file_path(path: str | os.PathLike[str], *, uri: bool) -> str | None:
         # No mode bits to set (module docstring), and Windows URIs carry a
         # drive letter sqlite strips its own way: pass them through.
         return None
-    parts = urlsplit(text)
-    # surrogateescape keeps an undecodable %XX byte as that raw byte, which is
-    # the name sqlite opens; the default "replace" would secure a different one.
-    file_path = unquote(parts.path, errors="surrogateescape")
-    mode = parse_qs(parts.query).get("mode", [""])[-1]
+    # By hand, not urlsplit: it deletes tab/newline/CR anywhere in the URI,
+    # so a file named with one would have its lookup land on a sibling.
+    uri_path, _, query = text[len("file:"):].split("#", 1)[0].partition("?")
+    auth, sep, tail = uri_path[2:].partition("/") if uri_path.startswith("//") else ("", "", "")
+    uri_path = sep + tail if uri_path.startswith("//") else uri_path
+    file_path = unquote(uri_path, errors="surrogateescape")
+    mode = parse_qs(query).get("mode", [""])[-1]
     if file_path in ("", ":memory:") or mode == "memory":
         return None
-    if parts.netloc not in ("", "localhost"):
+    if auth.lower() not in ("", "localhost"):
         raise PermissionError(f"refusing SQLite URI with a remote authority: {text}")
     if mode in ("ro", "rw") and not os.path.lexists(file_path):
         return None
@@ -358,7 +383,9 @@ def connect_private_sqlite(
     already exist; create it with :func:`private_dir` if it is dedicated to
     this store.
     """
-    file_path = _sqlite_file_path(path, uri=bool(connect_kwargs.get("uri")))
+    uri_enabled = bool(connect_kwargs.get("uri"))
+    target = _canonicalize_sqlite_uri(path, uri=uri_enabled)
+    file_path = _sqlite_file_path(target, uri=uri_enabled)
     if file_path is not None:
         ensure_private_file(file_path, what=what)
         # A crash can leave -wal/-shm/-journal sidecars behind with the mode
@@ -370,7 +397,7 @@ def connect_private_sqlite(
             _narrow_existing(file_path + suffix, what=f"{what} {suffix[1:]} file", missing_ok=True)
     # ``**connect_kwargs: Any`` makes mypy type the call as ``Any``; the
     # annotation pins it back to the real return type.
-    conn: sqlite3.Connection = sqlite3.connect(os.fspath(path), **connect_kwargs)
+    conn: sqlite3.Connection = sqlite3.connect(target, **connect_kwargs)
     return conn
 
 
