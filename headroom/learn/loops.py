@@ -188,10 +188,10 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
 # redirection does not: it and its target are no operands of the command, but
 # the file an input redirection reads is named all the same (`cat <0`).
 _OPERATOR_RE = re.compile(r"[|&;<>]+|[()]")
-_REDIRECTION_RE = re.compile(r"&?[<>]+[&|]?")
+_REDIRECTION_RE = re.compile(r"\d*&?[<>]+[&|]?")
 # What ends a `case` arm; the next arm's pattern follows.
 _CASE_ARM_ENDS = frozenset({";;", ";&", ";;&"})
-_INPUT_REDIRECTIONS = frozenset({"<", "<>"})
+_INPUT_REDIRECTION_RE = re.compile(r"\d*<>?")
 # Stands in for a numeric file operand while limits are collapsed around it.
 _KEPT = "\x00"
 # Words of a shell command. Each line break is a word of its own, and so is
@@ -199,9 +199,11 @@ _KEPT = "\x00"
 # `cat 0|head` is `cat 0 | head`. A quoted part, or a character after `\` or a backtick, stays
 # in its word (`grep 'a|b'`, `\;`). A lone escape before a line break, or a
 # quote that is never closed, is a word by itself. A `#` that starts a word
-# starts a comment, one word up to the end of its line.
+# starts a comment, one word up to the end of its line. A file descriptor
+# written against its redirection stays with it: `2>/dev/null` redirects
+# stderr, while `2 >/dev/null` reads a file named 2.
 _SHELL_WORD_RE = re.compile(
-    r"""(?<![^\s|&;<>()])#[^\n]*|\n|[|&;<>]+|[()]"""
+    r"""(?<![^\s|&;<>()])#[^\n]*|\n|(?<![^\s|&;<>()])\d+[<>][<>&|]?|[|&;<>]+|[()]"""
     r"""|(?:[^\s|&;<>()'"\\`]|[\\`][^\n]|'[^']*'|"(?:[^"\\`]|[\\`][\s\S])*")+"""
     r"""|[\\`'"]"""
 )
@@ -504,15 +506,19 @@ def _named_word_indices(words: list[str]) -> set[int]:
     (``cat 0``, ``grep 404 log``) would collapse, a name like an option
     (``head -- -n 0``) or one after a flag (``cat -n 0.txt``) would be stripped
     as a ``-n N`` limit. The file an input redirection reads is kept for any
-    command (``cat <0``). Other numbers in commands Learn does not know still
-    collapse.
+    command (``cat <0``), and so is which descriptor a redirection moves
+    (``2>``, ``2>&1``): ``1>/dev/null`` is not ``2>/dev/null``. Other numbers
+    in commands Learn does not know still collapse.
     """
     named = {i for command in _commands(words) for i in _command_operands(words, command)[1]}
-    named.update(
-        i + 1
-        for i, word in enumerate(words)
-        if word in _INPUT_REDIRECTIONS and _redirection_target(words, i)
-    )
+    for i, word in enumerate(words):
+        if not _REDIRECTION_RE.fullmatch(word):
+            continue
+        if word[0].isdigit():
+            named.add(i)
+        targeted = _redirection_target(words, i)
+        if targeted and (_INPUT_REDIRECTION_RE.fullmatch(word) or word.endswith("&")):
+            named.add(i + 1)
     return named
 
 

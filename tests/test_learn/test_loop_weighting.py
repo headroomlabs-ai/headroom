@@ -1048,6 +1048,12 @@ class TestShellCallsNameTheirFiles:
                 )
                 for day in (1, 2, 3)
             ],
+            # A descriptor against its redirection is no file: `2>` moves stderr,
+            # `2 >` reads a file named 2, `1>` moves stdout.
+            [
+                (cmd, "/repo")
+                for cmd in ("cat file 1>/dev/null", "cat file 2>/dev/null", "cat file 2 >/dev/null")
+            ],
             # A `(` in a comment opens nothing.
             [
                 (f"grep -F '(' logs/2026-12-0{day}*.log # lines with an opening (", "/repo")
@@ -1093,6 +1099,7 @@ class TestShellCallsNameTheirFiles:
             "outer-operand-after-command-substitution",
             "case-arm-with-opening-parenthesis",
             "case-arm-in-process-substitution",
+            "descriptors-against-redirections",
             "parenthesis-in-a-comment",
         ],
     )
@@ -1140,6 +1147,7 @@ class TestShellCallsNameTheirFiles:
                 for n in range(3)
             ],
             [(f"case $1 in tail) tail -n {10 * (n + 1)} 0;; esac", "/repo") for n in range(3)],
+            [(f"tail -n {10 * (n + 1)} 0 2>/dev/null", "/repo") for n in range(3)],
         ],
         ids=[
             "tail-limit",
@@ -1166,6 +1174,7 @@ class TestShellCallsNameTheirFiles:
             "growing-limit-in-process-substitution",
             "growing-limit-in-substitution-before-outer-files",
             "growing-limit-in-a-case-arm",
+            "growing-limit-with-stderr-redirected",
         ],
     )
     def test_same_file_pagination_in_one_directory_is_still_one_loop(self, commands):
@@ -1216,6 +1225,11 @@ class TestShellCallsNameTheirFiles:
     def test_a_windows_read_from_the_drive_root_keeps_the_drive(self, command):
         commands = [(command, w) for w in ("C:\\repo", "D:\\repo", "E:\\repo")]
         assert self._loops(commands, cwd="C:\\repo") == []
+
+    def test_stderr_and_a_file_named_2_are_not_one_loop(self):
+        # `2>/dev/null` hides stderr; `2 >/dev/null` reads a second file named 2.
+        commands = ["cat file 2>/dev/null", "cat file 2 >/dev/null", "cat file 2>/dev/null"]
+        assert self._loops([(command, "/repo") for command in commands]) == []
 
     def test_a_slash_workdir_in_a_windows_session_is_on_the_session_drive(self):
         workdirs = ("/repo", "C:\\repo", "C:\\repo\\src")
