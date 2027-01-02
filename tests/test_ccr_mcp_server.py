@@ -41,6 +41,90 @@ def test_shared_stats_work_without_fcntl(monkeypatch, tmp_path) -> None:
     assert events == [{"type": "compress", "timestamp": 1000.0, "pid": 4242}]
 
 
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        '{"timestamp":',  # Truncated JSON between two valid events.
+        "null",
+        "[]",
+        '{"timestamp": null}',
+        '{"timestamp": "invalid"}',
+        '{"timestamp": Infinity}',
+        '{"timestamp": 1000, "type": "compress", "input_tokens": -1}',
+        '{"timestamp": 1000, "type": "compress", "output_tokens": true}',
+        '{"timestamp": 1000, "type": "compress", "input_tokens": "bad"}',
+        '{"timestamp": 1000, "type": "compress", "output_tokens": []}',
+    ],
+)
+def test_shared_stats_skip_invalid_rows_without_losing_later_events(
+    monkeypatch, tmp_path, bad_row: str
+) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    before = {"timestamp": 999, "type": "compress", "input_tokens": 100, "output_tokens": 40}
+    after = {"timestamp": 1001, "type": "retrieve", "hash": "abc"}
+    path.write_text(
+        f"{json.dumps(before)}\n{bad_row}\n{json.dumps(after)}\n", encoding="utf-8", newline="\n"
+    )
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [before, after]
+    # A second reader must see the same valid events after pruning.
+    assert mcp_server._read_shared_events(window_seconds=60) == [before, after]
+
+
+def test_shared_stats_preserve_mixed_line_endings_during_pruning(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    path.write_bytes(b'{"timestamp":1}\r\n{"timestamp":999}\r{"timestamp":1000}\n')
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [
+        {"timestamp": 999},
+        {"timestamp": 1000},
+    ]
+    if mcp_server._HAS_FCNTL:
+        assert path.read_bytes() == b'{"timestamp":999}\n{"timestamp":1000}\n'
+
+
+@pytest.mark.skipif(not mcp_server._HAS_FCNTL, reason="requires locked pruning")
+def test_shared_stats_preserve_append_between_read_and_prune(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    path.write_text("null\n", encoding="utf-8", newline="\n")
+    fresh = {"timestamp": 1001, "type": "retrieve", "hash": "new"}
+
+    def append_before_pruning(_purpose: str) -> bool:
+        with path.open("a", encoding="utf-8", newline="\n") as writer:
+            writer.write(json.dumps(fresh) + "\n")
+        return True
+
+    # Complete a writer's append after the initial snapshot, before cleanup.
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_server._paths, "persistence_allowed", append_before_pruning)
+        mcp_server._read_shared_events(window_seconds=60)
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [fresh]
+    assert json.loads(path.read_text(encoding="utf-8")) == fresh
+
+
+@pytest.mark.parametrize("can_lock, can_write", [(False, True), (True, False)])
+def test_shared_stats_filter_without_unsafe_pruning(
+    monkeypatch, tmp_path, can_lock, can_write
+) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server, "_HAS_FCNTL", can_lock and mcp_server._HAS_FCNTL)
+    monkeypatch.setattr(mcp_server._paths, "persistence_allowed", lambda _: can_write)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    raw = 'null\n{"timestamp":1}\n{"timestamp":1000}\n'
+    path.write_text(raw, encoding="utf-8", newline="\n")
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [{"timestamp": 1000}]
+    assert path.read_text(encoding="utf-8") == raw
+
+
 # --- Shared compression store wiring ---------------------------------------
 # MCP's _get_local_store() must return the get_compression_store() singleton —
 # the same instance the proxy and response_handler use — so content compressed
