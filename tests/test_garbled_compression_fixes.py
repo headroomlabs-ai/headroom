@@ -263,7 +263,7 @@ def test_banner_survives_with_live_kompress_model(monkeypatch) -> None:
     monkeypatch.setattr(kc, "_kompress_cache", {model_id: triple})
     monkeypatch.setattr(kc, "_load_kompress", lambda *a, **k: triple)
 
-    prose = "The reviewer walked every module and found the loader wired twice. " * 12
+    prose = "The reviewer walked every module and found the loader wired twice. " * 200
     rows = json.dumps([{"id": i, "status": "ok"} for i in range(30)])
     content = HARNESS_BANNER + "\n" + prose.strip() + "\nScan table:\n" + rows
 

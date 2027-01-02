@@ -436,9 +436,12 @@ _BuiltinInvoke = Callable[["ContentRouter", CompressInput], "str | None"]
 MIN_RECOVERABLE_CUT_CHARS = 5_000
 
 
-def _cut_too_small(original: str, compressed: str, cache_key: str | None) -> bool:
+def _cut_too_small(original: str, result: Any) -> bool:
     """True when a cut with a retrieval marker saves less than a fetch may cost."""
-    return bool(cache_key) and len(original) - len(compressed) < MIN_RECOVERABLE_CUT_CHARS
+    return (
+        bool(getattr(result, "cache_key", None))
+        and len(original) - len(result.compressed) < MIN_RECOVERABLE_CUT_CHARS
+    )
 
 
 def _adapter_bias(inp: CompressInput) -> float:
@@ -6089,11 +6092,7 @@ class ContentRouter(Transform):
                 if compressor:
                     compressor_name = type(compressor).__name__
                     result = compressor.compress(content, context=context)
-                    compressed = (
-                        content
-                        if _cut_too_small(content, result.compressed, result.cache_key)
-                        else result.compressed
-                    )
+                    compressed = content if _cut_too_small(content, result) else result.compressed
                     compressed_tokens = _estimate_tokens(compressed)
                     decision_reason = "diff_compressor"
 
@@ -6819,9 +6818,9 @@ class ContentRouter(Transform):
                                 )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
-                        if _cut_too_small(
-                            text_to_compress, compressed, getattr(result, "cache_key", None)
-                        ):
+                        # One run of a split block: the caller weighs the block's
+                        # whole cut, since one fetch brings all of it back.
+                        if ccr_original is None and _cut_too_small(text_to_compress, result):
                             compressed, compressed_tokens = text_to_compress, None
                         if _yield_governor is not None and _yield_governor.enabled:
                             _yield_governor.record(
@@ -7065,6 +7064,7 @@ class ContentRouter(Transform):
             return None
         if _json_straddles_segments(content):
             return None
+        from ..parser import CCR_RETRIEVAL_MARKER_RE
         from .lossless_compaction import compact_lossless
 
         try:
@@ -7085,6 +7085,7 @@ class ContentRouter(Transform):
             return None
 
         out_parts: list[str] = []
+        needs_fetch = False
         for keep, text in runs:
             if keep:
                 out_parts.append(compact_lossless(text, kind))
@@ -7094,12 +7095,17 @@ class ContentRouter(Transform):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
+            needs_fetch = needs_fetch or bool(
+                CCR_RETRIEVAL_MARKER_RE.search(compressed)
+                and not CCR_RETRIEVAL_MARKER_RE.search(text)
+            )
             out_parts.append(compressed)
 
         result = "".join(out_parts)
         # Adopt only when it beats plain whole-block lossless compaction.
         baseline = compact_lossless(content, kind)
-        return result if len(result) < len(baseline) else None
+        least = MIN_RECOVERABLE_CUT_CHARS if needs_fetch else 1
+        return result if len(baseline) - len(result) >= least else None
 
     def _get_text_crusher(self) -> Any:
         """Get TextCrusher (Phase 2, lazy load). Returns None when disabled, or
