@@ -1726,20 +1726,27 @@ impl LogCompressor {
 
         let log_lines = self.parse_lines(&lines);
 
-        let selected = self.select_lines(&log_lines, bias, &mut stats);
+        let mut selected = self.select_lines(&log_lines, bias, &mut stats);
 
-        let (compressed_body, output_stats) = self.format_output(&selected, &log_lines);
+        let (compressed_body, mut output_stats) = self.format_output(&selected, &log_lines);
         let mut compressed = compressed_body;
-        let ratio = compressed.len() as f64 / content.len().max(1) as f64;
 
-        let dropped_bytes = content.len().saturating_sub(compressed.len());
-        if dropped_bytes < self.config.min_dropped_bytes {
-            stats.ccr_skip_reason = Some("below min_dropped_bytes; returned verbatim");
-            return (
-                verbatim(content, original_line_count, format, output_stats),
-                stats,
-            );
+        // Overwritten progress frames are not log lines: they must not pay for
+        // dropping some, and are worth removing on their own.
+        let min = self.config.min_dropped_bytes;
+        if effective_content.len().saturating_sub(compressed.len()) < min {
+            if content.len().saturating_sub(effective_content.len()) < min {
+                stats.ccr_skip_reason = Some("below min_dropped_bytes; returned verbatim");
+                return (
+                    verbatim(content, original_line_count, format, output_stats),
+                    stats,
+                );
+            }
+            compressed = effective_content.to_string();
+            selected = log_lines.clone();
+            output_stats.insert("selected".into(), original_line_count as u64);
         }
+        let ratio = compressed.len() as f64 / content.len().max(1) as f64;
 
         let mut cache_key = None;
         if self.config.enable_ccr {
@@ -4539,6 +4546,25 @@ mod tests {
             let (r, _) = c.compress_with_store(&log, 1.0, Some(&store));
             assert_eq!(r.compressed != log, drops, "{tests} tests");
             assert_eq!(r.cache_key.is_some(), drops, "{tests} tests");
+        }
+    }
+
+    #[test]
+    fn progress_redraws_do_not_pay_for_dropped_lines() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: 10_000,
+            ..LogCompressorConfig::default()
+        });
+        let store = InMemoryCcrStore::new();
+        let lines: String = (0..120)
+            .map(|i| format!("INFO step {i} finished\n"))
+            .collect();
+        let bar: String = (0..=100).map(|p| format!("\rDownloading {p}%")).collect();
+        for (bars, shrinks) in [(1, false), (10, true)] {
+            let log = format!("{lines}{}\n", bar.repeat(bars));
+            let (r, _) = c.compress_with_store(&log, 1.0, Some(&store));
+            assert!(r.compressed.starts_with(&lines), "{}", r.compressed);
+            assert_eq!(r.compressed != log, shrinks, "{bars} bars");
         }
     }
 }
