@@ -324,3 +324,9 @@ def test_wide_csv_keeps_embedded_commas_and_doubled_quotes():
     cells = ['"x, ""y"", z"' if j % 7 == 0 else f"{j:06d}" for j in range(57)]
     text = "\n".join(",".join(cells) for _ in range(10))
     assert elide_dense_lines(text) == (text, 0)
+
+
+def test_wide_csv_with_multiline_quoted_last_cell_is_kept():
+    cells = [f"{j:06d}" for j in range(56)]
+    text = "\n".join(",".join(cells) + ',"Check\nsensor"' for _ in range(10))
+    assert elide_dense_lines(text) == (text, 0)

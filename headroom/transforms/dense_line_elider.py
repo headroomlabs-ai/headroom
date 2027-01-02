@@ -73,7 +73,7 @@ def _is_csv_row(line: str) -> bool:
             width = 0
         elif ch in _CODE_SYNTAX:
             return False
-    return cells >= MIN_CSV_CELLS and not quoted
+    return cells >= MIN_CSV_CELLS
 
 
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
