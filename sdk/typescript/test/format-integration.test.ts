@@ -229,6 +229,36 @@ describe.skipIf(!RUN_INTEGRATION)("Format Integration: compress() auto-detects a
     console.log(`  Gemini: ${result.tokensBefore} → ${result.tokensAfter} (saved ${result.tokensSaved})`);
   });
 
+  it("Gemini format: a protected tool's output and its attachment both survive", async () => {
+    const { compress } = await import("../src/compress.js");
+
+    // `view` is a protected tool name: the proxy returns its output untouched. An attachment
+    // on the functionResponse must not change that, and has to come back too. The second
+    // tool is not protected, so the same body shrinks there, which is what the first case
+    // would do if the attachment took it off the protected path.
+    const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
+    const body = JSON.parse(bigToolOutput(200));
+    const conversation = (tool: string) => [
+      { role: "user", parts: [{ text: "Open the report." }] },
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: tool, args: { path: "report.json" } } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_1", name: tool, response: body, parts: [png] } }] },
+      { role: "model", parts: [{ text: "Loaded." }] },
+      { role: "user", parts: [{ text: "Any outliers?" }] },
+    ];
+
+    const kept = await compress(conversation("view"), { model: "gemini-2.0-flash", baseUrl: PROXY_URL });
+    expect(kept.compressed).toBe(true);
+    expect(kept.messages).toEqual(conversation("view"));
+
+    const shrunk = await compress(conversation("fetch_report"), { model: "gemini-2.0-flash", baseUrl: PROXY_URL });
+    const answer = shrunk.messages[2].parts[0].functionResponse;
+    expect(JSON.stringify(answer.response).length).toBeLessThan(JSON.stringify(body).length);
+    expect(answer.parts).toEqual([png]);
+    expect(shrunk.messages).toHaveLength(5);
+
+    console.log(`  Gemini protected tool: body ${JSON.stringify(body).length} kept; other tool ${JSON.stringify(body).length} → ${JSON.stringify(answer.response).length}`);
+  });
+
   // ======== SIMPLE STRING MESSAGES (ambiguous → defaults to OpenAI) ========
   it("Simple string messages work (default OpenAI detection)", async () => {
     const { compress } = await import("../src/compress.js");
