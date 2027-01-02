@@ -120,6 +120,11 @@ def _inputs() -> dict[str, str]:
             {"id": 3, "v": {"_compaction": "table", "_rows": [[1]]}},
             {"id": 4, "v": [{"_compaction": "x"}]},
         ],
+        # Brackets, quotes, commas and line breaks inside a bare JSON cell.
+        "tricky_strings_in_containers": [
+            {"id": i, "v": [s, {s: s}], "w": {"k]": [s]}, "end": i}
+            for i, s in enumerate(TRICKY_STRINGS)
+        ],
         "envelope_literal": _rows(
             4,
             lambda i: {
@@ -227,6 +232,17 @@ HANDWRITTEN = {
     "number_641_digits": "[1]{a:int}\n" + "1" * 641 + "\n",
     "number_640_digits": "[1]{a:int}\n" + "1" * 640 + "\n",
     "json_long_number": '[1]{a:json}\n"[' + "1" * 641 + ']"\n',
+    "json_bare_unmarked": '[1]{a:json,b:int}\n["x","y"],2\n',
+    "json_bare_list": '[1+]{a:json,b:int}\n["x,]\\"","y"],2\n',
+    "json_bare_object_last": '[1+]{b:int,a:json}\n2,{"k":{"n":[1,2]}}\n',
+    "json_bare_envelope": '[1+]{v:json}\n{"_compaction":"table"}\n',
+    "json_bare_unclosed": "[1+]{a:json,b:int}\n[1,2\n",
+    "json_bare_unterminated_string": '[1+]{a:json}\n["x]\n',
+    "json_bare_line_break": '[1+]{a:json}\n["x\ny"]\n',
+    "json_bare_cr": '[1+]{a:json}\n["x\ry"]\n',
+    "json_bare_wrong_bracket": "[1+]{a:json}\n[1}\n",
+    "json_bare_text_after": "[1+]{a:json}\n[1]x\n",
+    "json_bare_in_string_column": '[1+]{a:string}\n["x"]\n',
     "json_nan": "[1]{a:json}\nNaN\n",
     "json_lone_surrogate": '[1]{a:json}\n"""\\ud800"""\n',
     "json_surrogate_pair": '[1]{a:json}\n"""\\ud83d\\ude00"""\n',

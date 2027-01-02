@@ -208,9 +208,19 @@ def test_ccr_inject_marker_false_suppresses_opaque_blob_markers(fresh_toin):
 
     from headroom.config import CCRConfig
 
-    # Distinct >256-byte string cells trigger the opaque-blob path.
+    # Distinct >256-byte string cells trigger the opaque-blob path. The short
+    # notes keep the blobs under half the document: text that is most of it
+    # always stays.
     payload = json.dumps(
-        [{"id": i, "name": f"row{i}", "blob": f"sentinel{i}_" + "x" * 400} for i in range(60)]
+        [
+            {
+                "id": i,
+                "blob": f"sentinel{i}_" + "x" * 400,
+                "a": f"{i} " + "note " * 48,
+                "b": f"{i} " + "memo " * 48,
+            }
+            for i in range(60)
+        ]
     )
 
     on = SmartCrusher(

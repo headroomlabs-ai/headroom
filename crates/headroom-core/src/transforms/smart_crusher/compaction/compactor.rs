@@ -795,13 +795,13 @@ mod tests {
             .map(|row| row.split_once(',').map(|(_, cell)| cell).unwrap_or(row))
             .collect();
         assert_eq!(cells.len(), 6, "unexpected table:\n{formatted}");
-        // Real values stay as their CSV-quoted JSON; the string is a JSON string literal
+        // Real values stay as bare JSON; the string is a JSON string literal
         // (then CSV-quoted), which the decoder maps back to the string.
-        assert_eq!(cells[0], "\"[]\"");
+        assert_eq!(cells[0], "[]");
         assert_eq!(cells[1], "\"\"\"[]\"\"\"");
-        assert_eq!(cells[2], "\"[1,2]\"");
+        assert_eq!(cells[2], "[1,2]");
         assert_eq!(cells[3], "\"\"\"[1,2]\"\"\"");
-        assert_eq!(cells[4], "\"{}\"");
+        assert_eq!(cells[4], "{}");
         assert_eq!(cells[5], "\"\"\"{}\"\"\"");
     }
 

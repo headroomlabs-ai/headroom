@@ -118,6 +118,10 @@ impl CcrStore for StagedCcrWrites {
     }
 }
 
+/// A `text_max` under which an array becomes an exact table or stays as it
+/// is: no readable text is hidden and no row is dropped.
+const HIDE_NOTHING: usize = 0;
+
 type ProseHook<'a> = dyn Fn(&str, &str) -> Option<(String, String)> + 'a;
 
 /// Return type for `crush_array`.
@@ -540,8 +544,14 @@ impl SmartCrusher {
         // A string that is most of the document is the answer itself: hiding it
         // only makes the model fetch it back.
         let text_max = content.len() / 2;
-        let (crushed, info) =
+        let (mut crushed, mut info) =
             self.process_value_with_hook(&parsed, 0, query_context, bias, hook, text_max);
+        // Many smaller texts can add up to the answer too: then hide nothing
+        // readable, rows included.
+        if self.hidden_text_bytes(&crushed, &parsed) > text_max {
+            (crushed, info) =
+                self.process_value_with_hook(&parsed, 0, query_context, bias, hook, HIDE_NOTHING);
+        }
 
         // An unchanged value is passthrough, regardless of container type
         // or whitespace. Preserve its bytes, escapes, and numeric forms
@@ -590,6 +600,37 @@ impl SmartCrusher {
         value_references(crushed)
             .into_iter()
             .all(|h| existing.contains(h) || external.contains(h) || store.get(h).is_some())
+    }
+
+    /// Bytes of readable text (anything but base64) that `crushed` hides
+    /// behind opaque markers `parsed` did not already hold.
+    fn hidden_text_bytes(&self, crushed: &Value, parsed: &Value) -> usize {
+        let Some(store) = &self.ccr_store else {
+            return 0;
+        };
+        let existing = value_references(parsed);
+        let mut total = 0;
+        let mut stack = vec![crushed];
+        while let Some(v) = stack.pop() {
+            match v {
+                Value::String(s) => {
+                    for marker in s.split("<<ccr:").skip(1) {
+                        let hash = hex_prefix(marker);
+                        let kind = &marker[hash.len()..];
+                        if kind.starts_with(',')
+                            && !kind.starts_with(",base64,")
+                            && !existing.contains(hash)
+                        {
+                            total += store.get(hash).map_or(0, |text| text.len());
+                        }
+                    }
+                }
+                Value::Array(xs) => stack.extend(xs),
+                Value::Object(o) => stack.extend(o.values()),
+                _ => {}
+            }
+        }
+        total
     }
 
     /// Maximum recursion depth for nested JSON. Mirrors Python's
@@ -675,7 +716,7 @@ impl SmartCrusher {
                             // Adaptive sizing can decide to keep every row even after the
                             // analysis threshold is crossed. Match the below-threshold path
                             // so nested values still receive their own safe transforms.
-                            if result.strategy_info == "none:adaptive_at_limit" {
+                            if result.strategy_info.starts_with("none:") {
                                 info_parts.push(format!(
                                     "{}({}->{})",
                                     result.strategy_info,
@@ -750,7 +791,7 @@ impl SmartCrusher {
                             }
                             return (Value::Array(items), info_parts.join(","));
                         }
-                        ArrayType::StringArray => {
+                        ArrayType::StringArray if text_max != HIDE_NOTHING => {
                             let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
                             let (crushed, strategy) = crush_string_array(&strs, &self.config, bias);
                             info_parts.push(format!("{}({}->{})", strategy, n, crushed.len()));
@@ -762,7 +803,7 @@ impl SmartCrusher {
                             self.append_scalar_drop_sentinel(&mut crushed_values, arr);
                             return (Value::Array(crushed_values), info_parts.join(","));
                         }
-                        ArrayType::NumberArray => {
+                        ArrayType::NumberArray if text_max != HIDE_NOTHING => {
                             let (crushed, strategy) = crush_number_array(arr, &self.config, bias);
                             info_parts.push(format!("{}({}->{})", strategy, n, crushed.len()));
                             let mut crushed_values = crushed;
@@ -770,7 +811,7 @@ impl SmartCrusher {
                             self.append_scalar_drop_sentinel(&mut crushed_values, arr);
                             return (Value::Array(crushed_values), info_parts.join(","));
                         }
-                        ArrayType::MixedArray => {
+                        ArrayType::MixedArray if text_max != HIDE_NOTHING => {
                             let (crushed, strategy) =
                                 self.crush_mixed_array(arr, query_context, bias);
                             info_parts.push(format!("{}({}->{})", strategy, n, crushed.len()));
@@ -780,7 +821,7 @@ impl SmartCrusher {
                             self.append_scalar_drop_sentinel(&mut crushed_values, arr);
                             return (Value::Array(crushed_values), info_parts.join(","));
                         }
-                        // NestedArray, BoolArray, Empty → fall through
+                        // NestedArray, BoolArray, Empty, HIDE_NOTHING → fall through
                         // to recursive descent.
                         _ => {}
                     }
@@ -1056,7 +1097,15 @@ impl SmartCrusher {
                 // with the store; it ships too, labelled `ccr_backed`.
                 // A NaN minimum compares false both ways: read it as unmet.
                 let min_ratio = self.config.lossless_min_savings_ratio;
-                let label = if min_ratio.is_nan() || savings_ratio < min_ratio {
+                // When nothing may be hidden the other choice is the raw rows,
+                // so any table wins that is smaller as it ships: escaped,
+                // inside a JSON string.
+                let too_little = if text_max == HIDE_NOTHING {
+                    serde_json::to_string(&rendered).map_or(true, |s| s.len() >= input_bytes)
+                } else {
+                    savings_ratio < min_ratio
+                };
+                let label = if min_ratio.is_nan() || too_little {
                     None
                 } else if stage.round_trips(&rendered, items) {
                     Some("lossless")
@@ -1086,6 +1135,18 @@ impl SmartCrusher {
                     };
                 }
             }
+        }
+
+        if text_max == HIDE_NOTHING {
+            return CrushArrayResult {
+                items: items.to_vec(),
+                strategy_info: "none:text_kept".to_string(),
+                ccr_hash: None,
+                dropped_summary: String::new(),
+                compacted: None,
+                compaction_kind: None,
+                constant_fields_sentinel: false,
+            };
         }
 
         // ── Strict lossless-only mode ──
@@ -2322,7 +2383,10 @@ mod tests {
                     })
                 })
                 .collect();
-            let input = json!({"domains": rows}).to_string();
+            let about: serde_json::Map<String, Value> = (0..40)
+                .map(|i| (format!("note_{i}"), json!("a short note. ".repeat(17))))
+                .collect();
+            let input = json!({"domains": rows, "about": about}).to_string();
             let result = c.crush(&input, "list the available domains", 1.0);
 
             assert!(
@@ -2814,7 +2878,11 @@ mod tests {
                 .map(|i| json!({"line": i, "blob": format!("{name}{i}{}", "x".repeat(300))}))
                 .collect()
         };
-        let both = json!({"before": field("b"), "after": field("a")});
+        // Enough visible text that the blobs are under half the document.
+        let about: serde_json::Map<String, Value> = (0..40)
+            .map(|i| (format!("note_{i}"), json!("a short note. ".repeat(17))))
+            .collect();
+        let both = json!({"before": field("b"), "after": field("a"), "about": about});
         let config = || SmartCrusherConfig {
             lossless_min_savings_ratio: 0.0,
             ..SmartCrusherConfig::default()
@@ -3035,12 +3103,42 @@ mod tests {
     }
 
     #[test]
+    fn many_texts_that_add_up_to_the_answer_are_never_hidden() {
+        let c = SmartCrusher::new(SmartCrusherConfig::default());
+        let rows: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "body": format!("note {i} {}", "some words here. ".repeat(30))}))
+            .collect();
+        let out = c
+            .crush(&json!({"rows": rows}).to_string(), "", 1.0)
+            .compressed;
+        assert!(!out.contains("<<ccr:"), "hidden: {out}");
+        assert!(out.contains("{id:int,body:string}"), "no table: {out}");
+    }
+
+    #[test]
+    fn a_table_of_lists_or_objects_is_smaller_than_its_rows() {
+        let c = SmartCrusher::new(SmartCrusherConfig::default());
+        for cell in [json!(["a", "b"]), json!({"x": {"y": "z"}})] {
+            let rows: Vec<Value> = (0..20).map(|i| json!({"id": i, "v": cell})).collect();
+            let doc = Value::Array(rows).to_string();
+            let out = c.crush(&doc, "", 1.0).compressed;
+            assert!(
+                out.len() <= doc.len(),
+                "{} -> {}: {out}",
+                doc.len(),
+                out.len()
+            );
+        }
+    }
+
+    #[test]
     fn text_that_is_a_small_part_of_the_answer_can_still_be_hidden() {
         let c = SmartCrusher::new(SmartCrusherConfig::default());
         let doc = json!({
             "a": "first note, long enough to hide. ".repeat(20),
             "b": "second note, long enough to hide. ".repeat(20),
             "c": "third note, long enough to hide. ".repeat(20),
+            "main": "the answer itself. ".repeat(150),
         });
         let out = c.crush(&doc.to_string(), "", 1.0).compressed;
         assert_eq!(out.matches(",string,").count(), 3, "{out}");

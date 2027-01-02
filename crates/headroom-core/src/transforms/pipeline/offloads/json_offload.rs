@@ -299,12 +299,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        let input = serde_json::json!([
-            {"description": diff},
-            {"description": diff},
-            {"description": diff},
-        ])
-        .to_string();
+        // Short notes, so the diffs are under half the document.
+        let note = "a short note. ".repeat(17);
+        let row = serde_json::json!({
+            "description": diff, "a": note, "b": note, "c": note, "d": note,
+        });
+        let input = serde_json::json!([row, row, row]).to_string();
         let store = InMemoryCcrStore::new();
         let output = offload()
             .apply(&input, &CompressionContext::default(), &store, &input)
@@ -324,8 +324,9 @@ mod tests {
     #[test]
     fn prose_hook_preserves_opaque_html_leaf() {
         let html = "<html><body><p>".to_string() + &"x".repeat(300) + "</p></body></html>";
-        let input = serde_json::json!([{"summary": html}, {"summary": html}, {"summary": html}])
-            .to_string();
+        let note = "a short note. ".repeat(17);
+        let row = serde_json::json!({"summary": html, "a": note, "b": note});
+        let input = serde_json::json!([row, row, row]).to_string();
         let store = InMemoryCcrStore::new();
         let result = offload()
             .apply(
