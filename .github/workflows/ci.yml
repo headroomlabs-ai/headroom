@@ -142,7 +142,8 @@ jobs:
           python-version: ${{ env.PY_VERSION }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: 1.95.0 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
@@ -167,6 +168,8 @@ jobs:
         with:
           python-version: ${{ env.PY_VERSION }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.98.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
@@ -261,7 +264,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: runner.os == 'macOS'
         with:
-          toolchain: 1.95.0 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.os == 'macOS'
         with:
@@ -457,7 +461,7 @@ jobs:
           python-version: ${{ env.PY_VERSION }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: 1.95.0 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
           components: rustfmt, clippy
       - name: Verify native build toolchain
         run: |
@@ -636,7 +640,8 @@ jobs:
           restore-keys: ${{ runner.os }}-pip-build-
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: 1.95.0 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.98.1 # Keep in sync with rust-toolchain.toml.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
