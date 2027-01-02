@@ -64,7 +64,7 @@ def test_antigravity_cloudcode_route_uses_daily_endpoint(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {
-        "url": "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        "url": "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
         "provider": "gemini",
         "model": "claude-sonnet-4-6",
     }
@@ -135,7 +135,7 @@ def test_antigravity_header_detection_is_case_insensitive(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {
-        "url": "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        "url": "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
         "provider": "gemini",
         "model": "claude-opus-4-6-thinking",
     }
@@ -158,7 +158,7 @@ def test_antigravity_route_does_not_cross_route_to_cloudcode_override(monkeypatc
 
     assert response.status_code == 200
     assert response.json() == {
-        "url": "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        "url": "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
         "provider": "gemini",
         "model": "claude-sonnet-4-6",
     }
@@ -196,3 +196,34 @@ def test_cloudcode_override_does_not_leak_between_app_instances(monkeypatch):
         second.json()["url"]
         == "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
     )
+
+
+def test_gemini_handler_reuses_cloudcode_antigravity_daily_api_url() -> None:
+    from headroom.providers.cloudcode import ANTIGRAVITY_DAILY_API_URL
+    from headroom.proxy.handlers import gemini as gemini_handler
+
+    assert gemini_handler.ANTIGRAVITY_DAILY_API_URL is ANTIGRAVITY_DAILY_API_URL
+    assert gemini_handler.ANTIGRAVITY_DAILY_API_URL == "https://daily-cloudcode-pa.googleapis.com"
+
+
+def test_antigravity_passthrough_routes_use_daily_endpoint(monkeypatch):
+    async def fake_passthrough(self, request, base_url, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return JSONResponse({"path": request.url.path, "base_url": base_url})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_passthrough", fake_passthrough)
+
+    with TestClient(create_app(ProxyConfig(optimize=False))) as client:
+        for path in (
+            "/v1internal:loadCodeAssist",
+            "/v1internal:fetchAvailableModels",
+        ):
+            response = client.post(
+                path,
+                headers={"User-Agent": "Antigravity/1.5.30 Darwin/arm64"},
+                json={},
+            )
+            assert response.status_code == 200
+            assert response.json() == {
+                "path": path,
+                "base_url": "https://daily-cloudcode-pa.googleapis.com",
+            }
