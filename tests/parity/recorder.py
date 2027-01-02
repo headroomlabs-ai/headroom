@@ -723,6 +723,28 @@ def _varied_content_detector_inputs() -> list[str]:
         "protected enum Baz { A, B }\n"
     )
 
+    # Names errors on enough lines to look like a log, but is code (#4321).
+    error_heavy_code = (
+        "from json import loads\n"
+        "import logging\n\n"
+        "class LoadError(Exception):\n"
+        "    pass\n\n"
+        "def load(path):\n"
+        "    try:\n"
+        "        return loads(open(path).read())\n"
+        "    except ValueError as error:\n"
+        '        logging.error("bad settings: %s", error)\n'
+        "        raise LoadError(path) from error\n"
+    )
+    # Quotes enough code to look like source, but is a test failure log.
+    pytest_fragment = "".join(
+        f"    def test_load_{i}():\n"
+        "        from settings import load\n"
+        f'>       assert load("{i}.json") == {{}}\n'
+        f"E       settings.LoadError: error in {i}.json\n"
+        for i in range(5)
+    )
+
     plain_text = "Just some prose text without any structure or special markers."
     empty = ""
     whitespace = "   \n\t  \n"
@@ -746,6 +768,8 @@ def _varied_content_detector_inputs() -> list[str]:
         go_code,
         rust_code,
         java_code,
+        error_heavy_code,
+        pytest_fragment,
         plain_text,
         empty,
         whitespace,

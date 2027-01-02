@@ -1,0 +1,15 @@
+{
+  "config": {},
+  "input": "from json import loads\nimport logging\n\nclass LoadError(Exception):\n    pass\n\ndef load(path):\n    try:\n        return loads(open(path).read())\n    except ValueError as error:\n        logging.error(\"bad settings: %s\", error)\n        raise LoadError(path) from error\n",
+  "input_sha256": "00dcc90143bc24ad9dfcd2df85f4b670bdeec8df23a8920864857f65f2f0cb33",
+  "output": {
+    "confidence": 0.64,
+    "content_type": "source_code",
+    "metadata": {
+      "language": "python",
+      "pattern_matches": 4
+    }
+  },
+  "recorded_at": "2027-01-01T21:04:11.720076+00:00",
+  "transform": "content_detector"
+}
