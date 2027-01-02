@@ -29,10 +29,17 @@ from headroom.proxy.image_compression_decision import ImageCompressionDecision
 # ── Helpers ───────────────────────────────────────────────────────────
 
 
-def _config(*, image_optimize: bool = True, compressors: set[str] | None = None) -> Any:
+def _config(
+    *,
+    image_optimize: bool = True,
+    compressors: set[str] | None = None,
+    optimize: bool = True,
+) -> Any:
     """Minimal stand-in for ``HeadroomConfig`` — only the fields the
     decision reads."""
-    return SimpleNamespace(image_optimize=image_optimize, compressors=compressors)
+    return SimpleNamespace(
+        optimize=optimize, image_optimize=image_optimize, compressors=compressors
+    )
 
 
 def _msgs(n: int = 1) -> list[dict[str, str]]:
@@ -266,6 +273,11 @@ def test_apply_to_tags_for_every_skip_reason() -> None:
             "config": _config(),
             "messages": _msgs(),
         },
+        "compression_disabled": {
+            "headers": {},
+            "config": _config(optimize=False),
+            "messages": _msgs(),
+        },
         "image_optimize_disabled": {
             "headers": {},
             "config": _config(image_optimize=False),
@@ -287,3 +299,38 @@ def test_apply_to_tags_for_every_skip_reason() -> None:
         tags: dict[str, str] = {}
         d.apply_to_tags(tags)
         assert tags.get("image_skip_reason") == expected_reason, expected_reason
+
+
+def test_paused_proxy_skips_image_compression() -> None:
+    """``config.optimize=False`` (``--no-optimize`` or ``POST /compression``)
+    stops image rewrites even though ``image_optimize`` stays on."""
+    config = _config()
+    assert ImageCompressionDecision.decide(
+        headers={}, config=config, messages=_msgs()
+    ).should_compress
+
+    config.optimize = False
+    paused = ImageCompressionDecision.decide(headers={}, config=config, messages=_msgs())
+    assert paused.should_compress is False
+    assert paused.passthrough_reason == "compression_disabled"
+    assert paused.config_optimize_enabled is False
+    assert paused.image_optimize_enabled is True
+
+    config.optimize = True
+    assert ImageCompressionDecision.decide(
+        headers={}, config=config, messages=_msgs()
+    ).should_compress
+
+
+def test_bypass_beats_paused_proxy() -> None:
+    d = ImageCompressionDecision.decide(
+        headers={"x-headroom-bypass": "true"}, config=_config(optimize=False), messages=_msgs()
+    )
+    assert d.passthrough_reason == "bypass_header"
+
+
+def test_paused_proxy_beats_image_optimize_disabled() -> None:
+    d = ImageCompressionDecision.decide(
+        headers={}, config=_config(optimize=False, image_optimize=False), messages=_msgs()
+    )
+    assert d.passthrough_reason == "compression_disabled"
