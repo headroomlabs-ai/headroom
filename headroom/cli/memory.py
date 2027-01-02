@@ -492,7 +492,7 @@ def _search_content(store: SQLiteMemoryStore, query: str, mem_filter: MemoryFilt
             f"""
             SELECT * FROM memories
             WHERE {" AND ".join(conditions)}
-            ORDER BY created_at DESC
+            ORDER BY headroom_utc_timestamp(created_at) DESC
             LIMIT ?
             """,
             (*params, mem_filter.limit),

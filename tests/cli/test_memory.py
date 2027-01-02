@@ -5,7 +5,7 @@ These tests use real SQLite databases (temp files) - no mocks.
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -337,6 +337,35 @@ class TestMemoryList:
 
         assert result.exit_code == 0
         assert "target" in result.output
+
+    def test_search_orders_offset_timestamps_before_limit(
+        self, runner: CliRunner, temp_db: str
+    ) -> None:
+        store = SQLiteMemoryStore(temp_db)
+        newer = datetime.now(timezone.utc) - timedelta(minutes=5)
+        older = (newer - timedelta(minutes=10)).astimezone(timezone(timedelta(hours=2)))
+        rows = [
+            Memory(id="older", content="notes old", created_at=older, valid_from=older),
+            Memory(id="newer", content="notes new", created_at=newer, valid_from=newer),
+        ]
+        asyncio.run(store.save_batch(rows))
+        result = runner.invoke(
+            main,
+            [
+                "memory",
+                "list",
+                "--db-path",
+                temp_db,
+                "--search",
+                "notes",
+                "--since",
+                "1h",
+                "-n",
+                "1",
+            ],
+        )
+        assert result.exit_code == 0
+        assert "newer" in result.output
 
     def test_list_empty_db(self, runner: CliRunner, temp_db: str) -> None:
         """List from empty database."""
