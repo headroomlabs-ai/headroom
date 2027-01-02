@@ -24,6 +24,11 @@ messages, scoped to the tenant and the pipeline settings. It only saves CPU:
 an evicted or missing entry is recomputed to the same bytes.
 ``HEADROOM_REPLAY_MEMO_MB=0`` turns it off, so nothing derived from a
 conversation outlives its request.
+
+``track`` mode uses the same recomputation once, for a conversation whose
+stored copy is gone (a break longer than the copy is kept, a restart, the
+memory budget). Its turns were compressed tail by tail too, so the result is
+what was sent before, and the provider's cache still matches.
 """
 
 from __future__ import annotations
@@ -34,11 +39,13 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
+from ..exceptions import ReplayBudgetExceededError
 from .compression_store import pin_request_entries, store_refused_this_pass
 
 logger = logging.getLogger(__name__)
@@ -47,6 +54,9 @@ PREFIX_MODE_ENV = "HEADROOM_PREFIX_MODE"
 REPLAY_MEMO_MB_ENV = "HEADROOM_REPLAY_MEMO_MB"
 PREFIX_MODES = ("track", "replay")
 DEFAULT_REPLAY_MEMO_MB = 256
+# How long ``track`` mode may spend recomputing a conversation it has no copy of.
+# It happens once per loss; past this, waiting costs more than the re-write.
+LOST_PREFIX_BUDGET_SECONDS = 5.0
 
 _ASSISTANT_ROLES = frozenset({"assistant", "model"})
 # Upstream credentials a request can carry. The memo key includes a digest of
@@ -339,6 +349,7 @@ def replay_compress(
     memo: ReplayMemo | None = None,
     memo_scope: str = "",
     breaks: frozenset[int] = frozenset(),
+    budget_seconds: float | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     """Compress ``messages`` so every re-sent message comes out as it did when it was new.
 
@@ -347,12 +358,13 @@ def replay_compress(
     than the messages that changes the pipeline's output (tenant, pipeline,
     model, options). Returns the final messages and the live tail's pipeline
     result (None when the request has no tail after its last assistant
-    message).
+    message). Raises ``ReplayBudgetExceededError`` when earlier tails take longer
+    than ``budget_seconds``.
     """
     # One pin scope for the whole request: a later tail's CCR write must not
     # evict an entry an earlier tail's forwarded marker points at.
     with pin_request_entries():
-        return _replay_tails(messages, run_pipeline, memo, memo_scope, breaks)
+        return _replay_tails(messages, run_pipeline, memo, memo_scope, breaks, budget_seconds)
 
 
 def _replay_tails(
@@ -361,18 +373,25 @@ def _replay_tails(
     memo: ReplayMemo | None,
     memo_scope: str,
     breaks: frozenset[int],
+    budget_seconds: float | None,
 ) -> tuple[list[dict[str, Any]], Any]:
     stripped = [_strip_cache_control(m) for m in messages]
     out: list[dict[str, Any]] = []
     key = hashlib.sha256(memo_scope.encode()).hexdigest()
     last_result = None
     pos = 0
+    started = time.monotonic()
     for start, end in tail_spans(stripped, breaks):
         out.extend(copy.deepcopy(stripped[pos:start]))  # assistant messages pass through
         key = _chain(key, stripped[pos:end])
         live = end == len(stripped)
         cached = None if live or memo is None else memo.get(key)
         if cached is None:
+            if budget_seconds is not None and time.monotonic() - started > budget_seconds:
+                raise ReplayBudgetExceededError(
+                    f"recomputing the prefix stopped after {budget_seconds:g} s, "
+                    f"at message {start} of {len(stripped)}"
+                )
             token = _recomputing.set(not live)
             try:
                 compressed, result = run_pipeline(
@@ -419,6 +438,7 @@ def replay_apply(
     kwargs: Mapping[str, Any],
     use_memo: bool = True,
     breaks: frozenset[int] = frozenset(),
+    budget_seconds: float | None = None,
 ) -> Any:
     """Run ``apply(messages, frozen_message_count)`` (a pipeline's ``apply``) in replay mode.
 
@@ -440,6 +460,7 @@ def replay_apply(
         memo=get_replay_memo() if use_memo else None,
         memo_scope=replay_scope(tenant, pipeline, model, kwargs),
         breaks=breaks,
+        budget_seconds=budget_seconds,
     )
     if result is None:
         # Nothing after the last assistant message: everything is frozen, the
