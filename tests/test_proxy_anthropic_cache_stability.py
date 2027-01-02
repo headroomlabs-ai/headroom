@@ -1143,7 +1143,8 @@ def test_cache_mode_cold_start_forwards_pipeline_rewrites(monkeypatch) -> None:
 
         def _fake_apply(**kwargs):
             mutated = list(kwargs["messages"])
-            mutated[2] = {**mutated[2], "content": "REWRITTEN_CURRENT_TURN"}
+            if len(mutated) == 3:  # earlier turns run on their own first
+                mutated[2] = {**mutated[2], "content": "REWRITTEN_CURRENT_TURN"}
             return SimpleNamespace(
                 messages=mutated,
                 transforms_applied=["fake:mutated-latest"],

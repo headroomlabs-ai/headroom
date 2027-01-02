@@ -118,6 +118,10 @@ class CompressionError(HeadroomError):
     pass
 
 
+class ReplayBudgetExceededError(CompressionError):
+    """Raised when recomputing a conversation's forwarded prefix takes too long."""
+
+
 class TokenizationError(HeadroomError):
     """Raised when token counting fails.
 

@@ -43,10 +43,12 @@ import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.cache.prefix_replay import (
+    LOST_PREFIX_BUDGET_SECONDS,
     memo_tenant,
     prefix_replay_enabled,
     replay_apply,
     skipped_in_replay,
+    tail_spans,
 )
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
@@ -56,7 +58,9 @@ from headroom.ccr.tool_calls import has_ccr_retrieve_tool
 from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
+from headroom.exceptions import ReplayBudgetExceededError
 from headroom.log_safety import describe_exception, safe_id
+from headroom.paths import retains_content
 from headroom.pipeline import PipelineStage, summarize_routing_markers
 from headroom.proxy import public_errors
 from headroom.proxy.anthropic_wire import (
@@ -2415,6 +2419,19 @@ class AnthropicHandlerMixin:
             previous_original_messages = prefix_tracker.get_last_original_messages()
             previous_forwarded_messages = prefix_tracker.get_last_forwarded_messages()
             frozen_message_count = prefix_tracker.get_frozen_message_count()
+            # An earlier turn exists but no record of it does: the conversation
+            # outlived its tracker (a long break, a restart, the memory budget)
+            # or never came through this process.
+            _prefix_lost = (
+                not previous_forwarded_messages
+                and frozen_message_count == 0
+                # Which Reads matured is session state the request does not hold.
+                and not self.config.read_maturation
+                and retains_content()
+                and any(m.get("role") == "assistant" for m in original_client_messages)
+                and original_client_messages[-1].get("role") != "assistant"
+            )
+            _prefix_recomputed = False
             # Pre-strict-override tracker truth: >0 only when a provider cache
             # prefix was actually confirmed (or restored) for this session.
             tracker_frozen_count = frozen_message_count
@@ -2463,6 +2480,7 @@ class AnthropicHandlerMixin:
                         "disabled" if _cc_ttl is None else f"{_cc_ttl}s",
                         idle_seconds,
                     )
+                    _prefix_lost = False
                     if is_token_mode(self.config.mode):
                         frozen_message_count = 0
 
@@ -2665,9 +2683,12 @@ class AnthropicHandlerMixin:
                     from headroom.transforms.compression_policy import resolve_policy
 
                     compression_policy = resolve_policy(getattr(request.state, "auth_mode", None))
-                    if prefix_replay_enabled():
+                    replayed = None
+                    if prefix_replay_enabled() or _prefix_lost:
                         # Recompute the frozen prefix from the request instead
-                        # of replaying a stored copy (headroom.cache.prefix_replay).
+                        # of replaying a stored copy (headroom.cache.prefix_replay):
+                        # every turn in replay mode, and once in track mode when
+                        # the stored copy is gone.
                         # Runs inline: a background pass would send a tail one
                         # way now and another way once it lands.
                         _replay_kwargs = {
@@ -2678,34 +2699,53 @@ class AnthropicHandlerMixin:
                             "cache_ttl_seconds": _cc_ttl,
                             **proxy_pipeline_kwargs(self.config),
                         }
-                        async with stage_timer.measure("compression_first_stage"):
-                            result = await self._run_compression_in_executor(
-                                lambda: replay_apply(
-                                    lambda msgs, frozen: self.anthropic_pipeline.apply(
-                                        messages=msgs,
+                        try:
+                            async with stage_timer.measure("compression_first_stage"):
+                                replayed = await self._run_compression_in_executor(
+                                    lambda: replay_apply(
+                                        lambda msgs, frozen: self.anthropic_pipeline.apply(
+                                            messages=msgs,
+                                            model=model,
+                                            context=extract_user_query(msgs),
+                                            frozen_message_count=frozen,
+                                            biases=biases,
+                                            protect=protect,
+                                            request_id=request_id,
+                                            **_replay_kwargs,
+                                        ),
+                                        messages,
+                                        tenant=memo_tenant(tenant_key, headers),
+                                        pipeline="anthropic",
                                         model=model,
-                                        context=extract_user_query(msgs),
-                                        frozen_message_count=frozen,
-                                        biases=biases,
-                                        protect=protect,
-                                        request_id=request_id,
-                                        **_replay_kwargs,
+                                        kwargs=_replay_kwargs,
+                                        # Hook input is per message; the memo key
+                                        # cannot see it. Outside replay mode this
+                                        # runs once per loss, so nothing is kept.
+                                        use_memo=prefix_replay_enabled()
+                                        and not (biases or protect),
+                                        budget_seconds=None
+                                        if prefix_replay_enabled()
+                                        else LOST_PREFIX_BUDGET_SECONDS,
                                     ),
-                                    messages,
-                                    tenant=memo_tenant(tenant_key, headers),
-                                    pipeline="anthropic",
-                                    model=model,
-                                    kwargs=_replay_kwargs,
-                                    # Hook input is per message; the memo key
-                                    # cannot see it.
-                                    use_memo=not (biases or protect),
-                                ),
-                                timeout=COMPRESSION_TIMEOUT_SECONDS,
-                            )
-                        optimized_messages = result.messages
-                        transforms_applied = result.transforms_applied
-                        pipeline_timing = result.timing
+                                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                                )
+                        except ReplayBudgetExceededError as e:
+                            logger.warning("[%s] %s; treating it as new", request_id, e)
+                    if replayed is not None:
+                        optimized_messages = replayed.messages
+                        transforms_applied = replayed.transforms_applied
+                        pipeline_timing = replayed.timing
                         optimized_tokens = tokenizer.count_messages(optimized_messages)
+                        if not prefix_replay_enabled():
+                            _prefix_recomputed = True
+                            # What the provider may hold; later steps must not touch it.
+                            frozen_message_count = tail_spans(messages)[-1][0]
+                            logger.info(
+                                "[%s] recomputed the forwarded prefix: no stored copy of "
+                                "this conversation (%d messages)",
+                                request_id,
+                                len(messages),
+                            )
                     elif is_token_mode(self.config.mode):
                         comp_cache = self._get_compression_cache(session_id)
                         from headroom.cache.prefix_tracker import (
@@ -3214,6 +3254,7 @@ class AnthropicHandlerMixin:
                 optimized_tokens > original_tokens
                 and not is_cache_mode(self.config.mode)
                 and not _overlay_replayed
+                and not _prefix_recomputed
                 and not prefix_replay_enabled()
             ):
                 logger.warning(

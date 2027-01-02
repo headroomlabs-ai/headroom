@@ -430,6 +430,20 @@ _BUILTIN_COMPRESSOR_DESCRIPTORS: tuple[CompressorDescriptor, ...] = (
 _BuiltinInvoke = Callable[["ContentRouter", CompressInput], "str | None"]
 
 
+# A cut the agent may have to fetch back must remove at least this much. One fetch
+# re-sends the conversation, about 20K tokens of cached input; measured on recorded
+# tool output, Kompress cuts under this size saved less than their fetches cost.
+MIN_RECOVERABLE_CUT_CHARS = 5_000
+
+
+def _cut_too_small(original: str, result: Any) -> bool:
+    """True when a cut with a retrieval marker saves less than a fetch may cost."""
+    return (
+        bool(getattr(result, "cache_key", None))
+        and len(original) - len(result.compressed) < MIN_RECOVERABLE_CUT_CHARS
+    )
+
+
 def _adapter_bias(inp: CompressInput) -> float:
     """Compression bias for a built-in call — the router's dispatch default (1.0).
 
@@ -2061,6 +2075,10 @@ def _has_markdown_heading(lines: list[str]) -> bool:
     )
 
 
+# How OpenCode returns a file: its path, its type, then the numbered lines.
+_WRAPPED_FILE_READ = re.compile(r"\s*<path>[^<\n]*</path>\s*<type>file</type>\s*<content>")
+
+
 def _detect_content(content: str) -> DetectionResult:
     """Detect content type, reading line-numbered code views as source code.
 
@@ -2068,6 +2086,10 @@ def _detect_content(content: str) -> DetectionResult:
     is re-checked by ``_try_detect_code_view``.
     """
     detection = _detect_content_chain(content)
+    if detection.content_type is ContentType.HTML and _WRAPPED_FILE_READ.match(content):
+        # The source of a page the agent read, not a page to extract text from:
+        # extraction drops the markup with no way to get it back.
+        return DetectionResult(ContentType.SOURCE_CODE, detection.confidence, {"language": "html"})
     if detection.content_type is ContentType.PLAIN_TEXT:
         return _try_detect_code_view(content) or detection
     return detection
@@ -2531,7 +2553,8 @@ def content_cache_key(
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
 _ROUTING_POLICY_REVISION = (
-    "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold,rust-lossless"
+    "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold,rust-lossless,"
+    "min-recoverable-cut"
 )
 
 
@@ -6069,10 +6092,8 @@ class ContentRouter(Transform):
                 if compressor:
                     compressor_name = type(compressor).__name__
                     result = compressor.compress(content, context=context)
-                    compressed, compressed_tokens = (
-                        result.compressed,
-                        _estimate_tokens(result.compressed),
-                    )
+                    compressed = content if _cut_too_small(content, result) else result.compressed
+                    compressed_tokens = _estimate_tokens(compressed)
                     decision_reason = "diff_compressor"
 
             elif strategy == CompressionStrategy.HTML:
@@ -6797,6 +6818,10 @@ class ContentRouter(Transform):
                                 )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
+                        # One run of a split block: the caller weighs the block's
+                        # whole cut, since one fetch brings all of it back.
+                        if ccr_original is None and _cut_too_small(text_to_compress, result):
+                            compressed, compressed_tokens = text_to_compress, None
                         if _yield_governor is not None and _yield_governor.enabled:
                             _yield_governor.record(
                                 _yield_ticket,
@@ -7039,6 +7064,7 @@ class ContentRouter(Transform):
             return None
         if _json_straddles_segments(content):
             return None
+        from ..parser import CCR_RETRIEVAL_MARKER_RE
         from .lossless_compaction import compact_lossless
 
         try:
@@ -7059,6 +7085,7 @@ class ContentRouter(Transform):
             return None
 
         out_parts: list[str] = []
+        needs_fetch = False
         for keep, text in runs:
             if keep:
                 out_parts.append(compact_lossless(text, kind))
@@ -7068,12 +7095,17 @@ class ContentRouter(Transform):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
+            needs_fetch = needs_fetch or bool(
+                CCR_RETRIEVAL_MARKER_RE.search(compressed)
+                and not CCR_RETRIEVAL_MARKER_RE.search(text)
+            )
             out_parts.append(compressed)
 
         result = "".join(out_parts)
         # Adopt only when it beats plain whole-block lossless compaction.
         baseline = compact_lossless(content, kind)
-        return result if len(result) < len(baseline) else None
+        least = MIN_RECOVERABLE_CUT_CHARS if needs_fetch else 1
+        return result if len(baseline) - len(result) >= least else None
 
     def _get_text_crusher(self) -> Any:
         """Get TextCrusher (Phase 2, lazy load). Returns None when disabled, or
@@ -7110,7 +7142,10 @@ class ContentRouter(Transform):
                 from .config_compressor import ConfigCompressor, ConfigCompressorConfig
 
                 self._config_compressor = ConfigCompressor(
-                    ConfigCompressorConfig(enable_ccr=self.config.ccr_inject_marker)
+                    ConfigCompressorConfig(
+                        enable_ccr=self.config.ccr_inject_marker,
+                        min_dropped_chars=MIN_RECOVERABLE_CUT_CHARS,
+                    )
                 )
             except ImportError:  # pragma: no cover - defensive; module is pure stdlib
                 logger.debug("ConfigCompressor not available")

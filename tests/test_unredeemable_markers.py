@@ -607,6 +607,9 @@ def test_anthropic_restored_result_is_not_recounted_on_the_event_loop(monkeypatc
 def test_anthropic_restore_keeps_client_checkpoints_beside_ccr_instructions(monkeypatch):
     # CCR system instructions add a leading message the client never sent; the
     # breakpoints re-placed after a restore must still align with the client's.
+    # Only a new conversation gets the instructions: a recomputed one may be
+    # cached, and they would change its system prompt.
+    monkeypatch.setattr("headroom.proxy.handlers.anthropic.LOST_PREFIX_BUDGET_SECONDS", -1.0)
     one_hour = {"type": "ephemeral", "ttl": "1h"}
     five_min = {"type": "ephemeral", "ttl": "5m"}
     messages = [

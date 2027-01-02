@@ -37,6 +37,7 @@ from headroom.cache.compression_store import get_compression_store, reset_compre
 from headroom.cache.prefix_tracker import PREFIX_STATE_FILE_ENV, SessionTrackerStore
 from headroom.ccr.tool_injection import CCRToolInjector
 from headroom.config import TransformResult
+from headroom.proxy.handlers import anthropic as anthropic_handler
 from headroom.proxy.server import ProxyConfig, create_app
 from headroom.transforms.pipeline import TransformPipeline
 from tests.test_anthropic_fork_lineage_cache import (
@@ -229,19 +230,38 @@ def test_restored_retrieval_references_resolve_to_their_originals(
             assert entry.original_content == originals[h]
 
 
-@pytest.mark.parametrize("scenario", list(_SCENARIOS))
-def test_without_the_state_file_a_restart_rewrites_the_prefix(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
+def test_without_the_state_file_a_restart_recomputes_the_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Default behavior is unchanged, and it is the bug the opt-in fixes, so
-    the test above is not vacuous."""
+    """The client re-sends every original, so losing Headroom's copy (a restart,
+    a break longer than it is kept) need not cost the provider's cache."""
     monkeypatch.delenv(PREFIX_STATE_FILE_ENV, raising=False)
+
+    previous, current, hit, _ = _restart_between_turns(monkeypatch, tmp_path, "kompress")
+
+    assert "[kompressed]" in _wire(previous), "nothing was compressed before the restart"
+    assert _wire(current[: len(previous)]) == _wire(previous)
+    assert hit >= len(previous) - 1
+    assert list(tmp_path.iterdir()) == [], "nothing may be written without the opt-in"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "budget"),
+    [
+        ("kompress", -1.0),  # a long conversation must not wait
+        ("read-maturation", 60.0),  # session state decided which Reads matured
+    ],
+)
+def test_a_prefix_that_is_not_recomputed_is_served_as_new(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str, budget: float
+) -> None:
+    monkeypatch.delenv(PREFIX_STATE_FILE_ENV, raising=False)
+    monkeypatch.setattr(anthropic_handler, "LOST_PREFIX_BUDGET_SECONDS", budget)
 
     previous, current, hit, _ = _restart_between_turns(monkeypatch, tmp_path, scenario)
 
     assert _wire(current[: len(previous)]) != _wire(previous)
     assert hit < len(previous) - 1
-    assert list(tmp_path.iterdir()) == [], "nothing may be written without the opt-in"
 
 
 def _two_conversations() -> SessionTrackerStore:
