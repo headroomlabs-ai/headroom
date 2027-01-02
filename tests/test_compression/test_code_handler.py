@@ -117,6 +117,21 @@ class TestRegexFallbackLanguages:
         start = code.index(sig)
         assert all(result.mask.mask[i] for i in range(start, start + len(sig)))
 
+    def test_exported_js_ts_signatures_preserved_in_regex_fallback(self, handler):
+        js = "export default function compute(x) {\n  const y = x + 1;\n  return y;\n}\n"
+        res_js = handler.get_mask(js, language="javascript")
+        sig_js = "export default function compute(x)"
+        start = js.index(sig_js)
+        assert all(res_js.mask.mask[i] for i in range(start, start + len(sig_js)))
+        bstart = js.index("const y = x + 1;")
+        assert not any(res_js.mask.mask[i] for i in range(bstart, bstart + len("const y = x + 1;")))
+
+        ts = "export abstract class Runner {\n  run() {\n    const z = 2;\n  }\n}\n"
+        res_ts = handler.get_mask(ts, language="typescript")
+        sig_ts = "export abstract class Runner"
+        start_ts = ts.index(sig_ts)
+        assert all(res_ts.mask.mask[i] for i in range(start_ts, start_ts + len(sig_ts)))
+
     def test_perl_sub_signature_preserved(self, handler):
         code = "sub add {\n    my ($a, $b) = @_;\n    return $a + $b;\n}\n"
         result = handler.get_mask(code, language="perl")
@@ -353,6 +368,138 @@ class TestTreeSitterContainers:
             f"class code preserved {result.preservation_ratio:.0%} — "
             "container bodies are leaking into the structural mask"
         )
+
+    @pytest.mark.parametrize("language", ["javascript", "typescript"])
+    def test_exported_function_body_compressible(self, handler, language):
+        """export_statement must not mark exported function bodies structural."""
+        body = "\n".join(f"  const step_{i} = {i} + 1;" for i in range(10))
+        code = f"export function compute(x) {{\n{body}\n  return x;\n}}\n"
+        result = handler.get_mask(code, language=language)
+        assert result.metadata["parser"] == "tree-sitter"
+
+        sig = "export function compute(x)"
+        start = code.index(sig)
+        assert all(result.mask.mask[i] for i in range(start, start + len(sig)))
+
+        bstart = code.index("const step_0 = 0 + 1;")
+        assert not any(
+            result.mask.mask[i] for i in range(bstart, bstart + len("const step_0 = 0 + 1;"))
+        ), f"exported {language} function body must stay compressible"
+        assert result.preservation_ratio < 0.5
+
+    @pytest.mark.parametrize("language", ["javascript", "typescript"])
+    def test_export_default_class_and_method_bodies_compressible(self, handler, language):
+        """export default class preserves class/method signatures, not method bodies."""
+        body = "\n".join(f"    const line_{i} = {i};" for i in range(10))
+        code = f"export default class Service {{\n  run(input) {{\n{body}\n    return input;\n  }}\n}}\n"
+        result = handler.get_mask(code, language=language)
+        assert result.metadata["parser"] == "tree-sitter"
+
+        for sig in ("export default class Service", "run(input)"):
+            start = code.index(sig)
+            assert all(result.mask.mask[i] for i in range(start, start + len(sig)))
+
+        bstart = code.index("const line_0 = 0;")
+        assert not any(
+            result.mask.mask[i] for i in range(bstart, bstart + len("const line_0 = 0;"))
+        ), f"exported {language} class method body must stay compressible"
+        assert result.preservation_ratio < 0.5
+
+    def test_exported_typescript_arrow_and_abstract_class_bodies_compressible(self, handler):
+        """Exported TS arrow functions and abstract classes keep signatures, compress bodies."""
+        code = (
+            "export const transform = (value: string): string => {\n"
+            "  const trimmed = value.trim();\n"
+            "  return trimmed.toUpperCase();\n"
+            "};\n\n"
+            "export abstract class Handler {\n"
+            "  process(item: number): number {\n"
+            "    const doubled = item * 2;\n"
+            "    return doubled;\n"
+            "  }\n"
+            "}\n"
+        )
+        result = handler.get_mask(code, language="typescript")
+        assert result.metadata["parser"] == "tree-sitter"
+
+        for sig in (
+            "export const transform = (value: string): string =>",
+            "export abstract class Handler",
+            "process(item: number): number",
+        ):
+            start = code.index(sig)
+            assert all(result.mask.mask[i] for i in range(start, start + len(sig)))
+
+        for body in ("const trimmed = value.trim();", "const doubled = item * 2;"):
+            bstart = code.index(body)
+            assert not any(result.mask.mask[i] for i in range(bstart, bstart + len(body)))
+
+    def test_reexport_and_type_export_stay_preserved(self, handler):
+        """Non-implementation exports (re-exports, types, interfaces, enums, constants) stay intact."""
+        code = (
+            "export { compute, Service } from './service';\n"
+            "export type RecordId = string | number;\n"
+            "export const VERSION = '1.0.0';\n"
+            "export interface CompressRequestConfig {\n"
+            "  targetRatio: number;\n"
+            "  protectRecent: boolean;\n"
+            "}\n"
+            "export enum Status {\n"
+            "  Pending = 'pending',\n"
+            "  Completed = 'completed',\n"
+            "}\n"
+            "export const value = build(() => { return 1; }, options);\n"
+        )
+        result = handler.get_mask(code, language="typescript")
+        assert result.metadata["parser"] == "tree-sitter"
+        for line in (
+            "export { compute, Service } from './service';",
+            "export type RecordId = string | number;",
+            "export const VERSION = '1.0.0';",
+            "targetRatio: number;",
+            "protectRecent: boolean;",
+            "Pending = 'pending',",
+            "Completed = 'completed',",
+            "export const value = build(() => { return 1; }, options);",
+        ):
+            start = code.index(line)
+            assert all(result.mask.mask[i] for i in range(start, start + len(line))), (
+                f"non-implementation export segment {line!r} must stay preserved"
+            )
+
+    def test_grouped_exports_and_default_param_callbacks_keep_all_signatures(self, handler):
+        """Grouped exports protect every binding name and ignore default-param callback blocks."""
+        code = (
+            "export const start = (x: number): number => {\n"
+            "  const a = x + 1;\n"
+            "  return a;\n"
+            "}, stop = (y: number): number => {\n"
+            "  const b = y - 1;\n"
+            "  return b;\n"
+            "};\n\n"
+            "export default function(cb = () => { return 1; }) {\n"
+            "  const inner = cb();\n"
+            "  return inner;\n"
+            "}\n"
+        )
+        result = handler.get_mask(code, language="typescript")
+        assert result.metadata["parser"] == "tree-sitter"
+
+        for sig in (
+            "export const start = (x: number): number =>",
+            "stop = (y: number): number =>",
+            "export default function(cb = () => { return 1; })",
+        ):
+            start = code.index(sig)
+            assert all(result.mask.mask[i] for i in range(start, start + len(sig))), (
+                f"signature {sig!r} must stay preserved"
+            )
+
+        for body in ("const a = x + 1;", "const b = y - 1;", "const inner = cb();"):
+            bstart = code.index(body)
+            assert not any(result.mask.mask[i] for i in range(bstart, bstart + len(body))), (
+                f"body {body!r} must stay compressible"
+            )
 
 
 class TestByteSpanToCharSpan:

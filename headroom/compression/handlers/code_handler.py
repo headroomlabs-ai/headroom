@@ -155,6 +155,7 @@ _STRUCTURAL_NODE_TYPES: dict[str, set[str]] = {
         "import_statement",
         "export_statement",
         "function_declaration",
+        "generator_function_declaration",
         "class_declaration",
         "method_definition",
         "arrow_function",  # Signature only
@@ -163,8 +164,11 @@ _STRUCTURAL_NODE_TYPES: dict[str, set[str]] = {
         "import_statement",
         "export_statement",
         "function_declaration",
+        "generator_function_declaration",
         "class_declaration",
+        "abstract_class_declaration",
         "method_definition",
+        "arrow_function",  # Signature only
         "interface_declaration",
         "type_alias_declaration",
     },
@@ -209,15 +213,30 @@ _SIGNATURE_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"^\s*@\w+(\([^)]*\))?\s*$", re.MULTILINE),
     ],
     "javascript": [
-        re.compile(r"^\s*(async\s+)?function\s+\w+\s*\([^)]*\)", re.MULTILINE),
-        re.compile(r"^\s*class\s+\w+(\s+extends\s+\w+)?", re.MULTILINE),
-        re.compile(r"^\s*(const|let|var)\s+\w+\s*=\s*(async\s+)?\([^)]*\)\s*=>", re.MULTILINE),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(async\s+)?function(\s*\*)?\s+\w+\s*\([^)]*\)",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?class\s+\w+(\s+extends\s+\w+)?",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+)?(const|let|var)\s+\w+\s*=\s*(async\s+)?\([^)]*\)\s*=>",
+            re.MULTILINE,
+        ),
     ],
     "typescript": [
-        re.compile(r"^\s*(async\s+)?function\s+\w+\s*(<[^>]+>)?\s*\([^)]*\)", re.MULTILINE),
-        re.compile(r"^\s*class\s+\w+(<[^>]+>)?(\s+extends\s+\w+)?", re.MULTILINE),
-        re.compile(r"^\s*interface\s+\w+(<[^>]+>)?", re.MULTILINE),
-        re.compile(r"^\s*type\s+\w+(<[^>]+>)?\s*=", re.MULTILINE),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(async\s+)?function(\s*\*)?\s+\w+\s*(<[^>]+>)?\s*\([^)]*\)",
+            re.MULTILINE,
+        ),
+        re.compile(
+            r"^\s*(export\s+(default\s+)?)?(abstract\s+)?class\s+\w+(<[^>]+>)?(\s+extends\s+\w+)?",
+            re.MULTILINE,
+        ),
+        re.compile(r"^\s*(export\s+)?interface\s+\w+(<[^>]+>)?", re.MULTILINE),
+        re.compile(r"^\s*(export\s+)?type\s+\w+(<[^>]+>)?\s*=", re.MULTILINE),
     ],
     "go": [
         re.compile(r"^\s*func\s+(\([^)]+\)\s+)?\w+\s*\([^)]*\)", re.MULTILINE),
@@ -403,6 +422,30 @@ class CodeStructureHandler(BaseStructureHandler):
         # Collect structural spans
         spans: list[CodeSpan] = []
 
+        def direct_impl_body(target: Any) -> Any | None:
+            """Return target's own direct function/class body child, if any."""
+            for child in _ts_children(target):
+                if _ts_kind(child) in ("statement_block", "class_body"):
+                    return child
+            return None
+
+        _export_wrapped_decls = frozenset(
+            {
+                "function_declaration",
+                "generator_function_declaration",
+                "class_declaration",
+                "abstract_class_declaration",
+            }
+        )
+        _export_impl_exprs = frozenset(
+            {
+                "arrow_function",
+                "function_expression",
+                "generator_function",
+                "class",
+            }
+        )
+
         def visit_node(node: Any, depth: int = 0) -> None:
             """Visit AST node and collect structural spans."""
             node_type = _ts_kind(node)
@@ -455,6 +498,114 @@ class CodeStructureHandler(BaseStructureHandler):
                     # inner function its signature/body split. A whole-
                     # node span here would preserve the function body.
                     pass
+                elif node_type == "export_statement":
+                    # Wrapper around JS/TS exported declarations. Split only
+                    # supported functions, classes, and direct function/class
+                    # initializers of exported bindings at their own body; keep
+                    # interfaces, enums, type aliases, re-exports, and plain
+                    # constant initializers fully structural.
+                    wrapped_decl = next(
+                        (c for c in children if _ts_kind(c) in _export_wrapped_decls),
+                        None,
+                    )
+                    wrapped_expr = next(
+                        (c for c in children if _ts_kind(c) in _export_impl_exprs),
+                        None,
+                    )
+                    wrapped_var_decl = next(
+                        (
+                            c
+                            for c in children
+                            if _ts_kind(c) in ("lexical_declaration", "variable_declaration")
+                        ),
+                        None,
+                    )
+                    if wrapped_decl is not None:
+                        spans.append(
+                            CodeSpan(
+                                start=_ts_start_byte(node),
+                                end=_ts_start_byte(wrapped_decl),
+                                role="export",
+                                is_structural=True,
+                            )
+                        )
+                    elif wrapped_expr is not None:
+                        body_node = direct_impl_body(wrapped_expr)
+                        spans.append(
+                            CodeSpan(
+                                start=_ts_start_byte(node),
+                                end=(
+                                    _ts_start_byte(body_node)
+                                    if body_node is not None
+                                    else _ts_end_byte(node)
+                                ),
+                                role="signature" if body_node is not None else node_type,
+                                is_structural=True,
+                            )
+                        )
+                    elif wrapped_var_decl is not None:
+                        declarators = [
+                            c
+                            for c in _ts_children(wrapped_var_decl)
+                            if _ts_kind(c) == "variable_declarator"
+                        ]
+                        declarator_bodies: list[tuple[Any, Any | None]] = []
+                        for decl in declarators:
+                            init_expr = next(
+                                (
+                                    c
+                                    for c in _ts_children(decl)
+                                    if _ts_kind(c) in _export_impl_exprs
+                                ),
+                                None,
+                            )
+                            declarator_bodies.append(
+                                (
+                                    decl,
+                                    direct_impl_body(init_expr) if init_expr is not None else None,
+                                )
+                            )
+                        if not any(body is not None for _, body in declarator_bodies):
+                            spans.append(
+                                CodeSpan(
+                                    start=_ts_start_byte(node),
+                                    end=_ts_end_byte(node),
+                                    role=node_type,
+                                    is_structural=True,
+                                )
+                            )
+                        else:
+                            # Preserve `export const ` / `export let ` / `export var ` prefix.
+                            spans.append(
+                                CodeSpan(
+                                    start=_ts_start_byte(node),
+                                    end=_ts_start_byte(declarators[0]),
+                                    role="export",
+                                    is_structural=True,
+                                )
+                            )
+                            for decl, init_body in declarator_bodies:
+                                spans.append(
+                                    CodeSpan(
+                                        start=_ts_start_byte(decl),
+                                        end=(
+                                            _ts_start_byte(init_body)
+                                            if init_body is not None
+                                            else _ts_end_byte(decl)
+                                        ),
+                                        role="signature" if init_body is not None else node_type,
+                                        is_structural=True,
+                                    )
+                                )
+                    else:
+                        spans.append(
+                            CodeSpan(
+                                start=_ts_start_byte(node),
+                                end=_ts_end_byte(node),
+                                role=node_type,
+                                is_structural=True,
+                            )
+                        )
                 else:
                     # Container definitions (class, impl, trait): the
                     # signature runs to the body start; the body is NOT
