@@ -182,6 +182,20 @@ def _assistant_words_and_text(content: Any) -> tuple[int, str]:
     return len(text.split()), text
 
 
+def _is_machine_written(d: dict[str, Any]) -> bool:
+    """True for a ``type: "user"`` line that Claude Code wrote itself.
+
+    Background-task results, scheduled prompts, messages from other sessions,
+    hook feedback, loaded skills and compaction summaries are all stored as user
+    messages. An interruption carries none of these fields.
+    """
+    if d.get("isMeta") or d.get("isCompactSummary"):
+        return True
+    origin = d.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    return kind is not None and kind != "human"
+
+
 def _human_text(content: Any) -> str | None:
     """Return human-typed text, or None for tool results / slash commands / meta."""
     if isinstance(content, str):
@@ -262,6 +276,9 @@ def _parse_session(path: Path) -> tuple[list[_Response], list[_HumanMsg], bool]:
                         recent_context.append(rc if isinstance(rc, str) else str(rc))
                         has_tools = True
             human = _human_text(content)
+            if human is not None and _is_machine_written(d):
+                recent_context.append(human)  # a reply can still echo it
+                human = None
             if human is None:
                 continue
             if _INTERRUPT_MARKER in human:
@@ -312,7 +329,7 @@ def _ordered_events(path: Path) -> list[tuple[float | None, str, _Response | _Hu
         elif ltype == "user":
             msg = d.get("message", {}) if isinstance(d.get("message"), dict) else {}
             text = _human_text(msg.get("content"))
-            if text is None:
+            if text is None or _is_machine_written(d):
                 continue
             if hi < len(humans):
                 out.append((humans[hi].ts, "human", humans[hi]))
