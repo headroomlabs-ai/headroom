@@ -13660,7 +13660,7 @@ class OpenAIHandlerMixin:
                     from headroom.transforms.cold_prefix import anthropic_cache_ttl_seconds
 
                     _session_cache_ttl = anthropic_cache_ttl_seconds(
-                        model_name, messages, body.get("system")
+                        model_name, messages, body.get("system"), body.get("cache_control")
                     )
                 # Idle since the last turn, not the last confirmed cache use: a
                 # gateway need not relay usage, and then nothing confirms any.

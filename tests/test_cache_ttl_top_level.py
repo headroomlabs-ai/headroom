@@ -276,3 +276,40 @@ def test_litellm_backend_ignores_the_top_level_ttl(
 
     assert forwarded and "cache_control" not in json.dumps(forwarded, default=str)
     assert resolved == [300]
+
+
+@pytest.mark.parametrize(("marker", "expected"), [(TTL_1H, 3600), (EPHEMERAL, 300)])
+def test_compress_endpoint_session_uses_top_level_ttl(marker: dict, expected: int) -> None:
+    seen: list = []
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        image_optimize=False,
+    )
+    client = TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    )
+    with client:
+        store = client.app.state.proxy.session_tracker_store
+        real_get_or_create = store.get_or_create
+
+        def _spy(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            seen.append(args[2] if len(args) > 2 else kwargs.get("cache_ttl_seconds"))
+            return real_get_or_create(*args, **kwargs)
+
+        store.get_or_create = _spy
+        response = client.post(
+            "/v1/compress",
+            json={
+                "model": "claude-sonnet-4-6",
+                "cache_control": marker,
+                "messages": PLAIN,
+                "config": {"session_id": "ttl-top-level"},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert seen == [expected]
