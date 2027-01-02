@@ -701,6 +701,45 @@ def test_install_windows_user_task_failure_cleans_up_and_falls_back(
     assert "will not run while you are logged off" in warning
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="runs the registered wscript action")
+@pytest.mark.parametrize("deploy_dir", ["deploy&default", "deploy dir"])
+def test_install_windows_user_task_fallback_action_reports_health_failure(
+    monkeypatch, tmp_path: Path, deploy_dir: str
+) -> None:
+    # The fallback health action must surface a failing runner's exit status
+    # (Task Scheduler's LastTaskResult), including from a path with `&`.
+    deploy = tmp_path / deploy_dir
+    deploy.mkdir()
+    _stub_windows_task_install(monkeypatch, deploy)
+    registrations: list[tuple[str, str]] = []
+
+    def fake_register(name: str, xml: str, *, expected_logon_type: str) -> None:
+        registrations.append((xml, expected_logon_type))
+        if expected_logon_type == "S4U":
+            raise _WindowsTaskRegistrationError("registration denied")
+
+    monkeypatch.setattr("headroom.install.supervisors._register_windows_task", fake_register)
+    monkeypatch.setattr(
+        "headroom.install.supervisors._cleanup_windows_tasks_for_fallback",
+        lambda names, must_delete: None,
+    )
+    install_supervisor(_manifest(supervisor=SupervisorKind.TASK.value))
+    (deploy / "ensure-headroom.ps1").write_text(
+        "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'ran.txt') -Value ran\nexit 13\n"
+    )
+
+    fallback_xml, fallback_logon_type = registrations[-1]
+    assert fallback_logon_type == "InteractiveToken"
+    action = _parse_windows_task_xml(fallback_xml).find(".//{*}Exec")
+    assert action is not None
+    command = action.findtext("{*}Command")
+    arguments = action.findtext("{*}Arguments")
+    result = subprocess.run(f'"{command}" {arguments}', timeout=120)
+
+    assert result.returncode == 13
+    assert (deploy / "ran.txt").read_text().strip() == "ran"
+
+
 def test_install_windows_user_task_silent_downgrade_uses_fallback(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
