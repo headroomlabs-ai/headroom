@@ -1420,6 +1420,7 @@ impl PyLogCompressorConfig {
         collapse_runtime_frames = true,
         trace_head_frames = 3,
         trace_app_frames = 5,
+        min_dropped_bytes = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1439,6 +1440,7 @@ impl PyLogCompressorConfig {
         collapse_runtime_frames: bool,
         trace_head_frames: usize,
         trace_app_frames: usize,
+        min_dropped_bytes: usize,
     ) -> Self {
         Self {
             inner: RustLogConfig {
@@ -1458,6 +1460,7 @@ impl PyLogCompressorConfig {
                 collapse_runtime_frames,
                 trace_head_frames,
                 trace_app_frames,
+                min_dropped_bytes,
             },
         }
     }

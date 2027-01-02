@@ -1012,7 +1012,7 @@ class TestCompressEndpointFrozenMessageCount:
     @staticmethod
     def _conversation(turns: int) -> list[dict]:
         log = "\n".join(
-            f"2026-07-31 12:00:{n:02d} INFO worker={n} req=r{n} took {n}ms" for n in range(60)
+            f"2026-07-31 12:00:{n:02d} INFO worker={n} req=r{n} took {n}ms" for n in range(300)
         )
         messages: list[dict] = []
         for i in range(turns):

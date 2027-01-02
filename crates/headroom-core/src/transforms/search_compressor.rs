@@ -861,9 +861,9 @@ enum ScanTier {
     Permissive,
 }
 
-/// The [`SearchCompressorConfig::min_dropped_bytes`] the proxy uses. On
-/// recorded coding sessions 6 of 15 searches with dropped matches needed one
-/// of them later. Fetching them back is another model call, about 20K tokens,
+/// The `min_dropped_bytes` the proxy uses for searches and logs. On recorded
+/// coding sessions 6 of 15 searches with dropped matches, and 4 of 19 logs with
+/// dropped lines, needed one of them later. Fetching them back is another model call, about 20K tokens,
 /// so dropping less than this costs more than it saves.
 pub const MIN_DROPPED_BYTES: usize = 10_000;
 

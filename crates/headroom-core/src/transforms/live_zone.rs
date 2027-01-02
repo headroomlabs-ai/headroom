@@ -611,7 +611,12 @@ fn smart_crusher() -> &'static SmartCrusher {
 
 fn log_compressor() -> &'static LogCompressor {
     static INSTANCE: OnceLock<LogCompressor> = OnceLock::new();
-    INSTANCE.get_or_init(|| LogCompressor::new(LogCompressorConfig::default()))
+    INSTANCE.get_or_init(|| {
+        LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: MIN_DROPPED_BYTES,
+            ..LogCompressorConfig::default()
+        })
+    })
 }
 
 fn search_compressor() -> &'static SearchCompressor {

@@ -182,6 +182,10 @@ pub struct LogCompressorConfig {
     pub trace_head_frames: usize,
     /// App-code (non-runtime) frames kept beyond the head when collapsing.
     pub trace_app_frames: usize,
+    /// Drop lines only when that removes at least this many bytes; otherwise
+    /// the log is left alone. Default 0 (always drop); the proxy uses
+    /// [`MIN_DROPPED_BYTES`](super::search_compressor::MIN_DROPPED_BYTES).
+    pub min_dropped_bytes: usize,
 }
 
 impl Default for LogCompressorConfig {
@@ -203,7 +207,29 @@ impl Default for LogCompressorConfig {
             collapse_runtime_frames: true,
             trace_head_frames: 3,
             trace_app_frames: 5,
+            min_dropped_bytes: 0,
         }
+    }
+}
+
+/// The result for a log that is left as it is. The whole-input counts in
+/// `counts` still describe it; only the selection changed: every line is kept.
+fn verbatim(
+    content: &str,
+    lines: usize,
+    format: LogFormat,
+    mut counts: BTreeMap<String, u64>,
+) -> LogCompressionResult {
+    counts.insert("selected".into(), lines as u64);
+    LogCompressionResult {
+        compressed: content.to_string(),
+        original: content.to_string(),
+        original_line_count: lines,
+        compressed_line_count: lines,
+        format_detected: format,
+        compression_ratio: 1.0,
+        cache_key: None,
+        stats: counts,
     }
 }
 
@@ -1706,6 +1732,15 @@ impl LogCompressor {
         let mut compressed = compressed_body;
         let ratio = compressed.len() as f64 / content.len().max(1) as f64;
 
+        let dropped_bytes = content.len().saturating_sub(compressed.len());
+        if dropped_bytes < self.config.min_dropped_bytes {
+            stats.ccr_skip_reason = Some("below min_dropped_bytes; returned verbatim");
+            return (
+                verbatim(content, original_line_count, format, output_stats),
+                stats,
+            );
+        }
+
         let mut cache_key = None;
         if self.config.enable_ccr {
             if ratio >= self.config.min_compression_ratio_for_ccr {
@@ -1716,21 +1751,8 @@ impl LogCompressor {
                     // which of them matter, so keep the whole log.
                     stats.ccr_skip_reason =
                         Some("fallback excerpt above ccr ratio; returned verbatim");
-                    // Whole-input counts still describe the input; only the
-                    // selection changed, and now every line is kept.
-                    let mut verbatim_stats = output_stats;
-                    verbatim_stats.insert("selected".into(), original_line_count as u64);
                     return (
-                        LogCompressionResult {
-                            compressed: content.to_string(),
-                            original: content.to_string(),
-                            original_line_count,
-                            compressed_line_count: original_line_count,
-                            format_detected: format,
-                            compression_ratio: 1.0,
-                            cache_key: None,
-                            stats: verbatim_stats,
-                        },
+                        verbatim(content, original_line_count, format, output_stats),
                         stats,
                     );
                 }
@@ -4499,6 +4521,24 @@ mod tests {
             }));
             let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
             assert!(out.contains("permission denied: /cache"), "{verb}: {out}");
+        }
+    }
+
+    #[test]
+    fn lines_are_dropped_only_when_that_removes_enough() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            min_dropped_bytes: 10_000,
+            ..LogCompressorConfig::default()
+        });
+        let store = InMemoryCcrStore::new();
+        for (tests, drops) in [(80, false), (600, true)] {
+            let mut log: String = (0..tests)
+                .map(|i| format!("tests/test_orders.py::test_total_{i} PASSED\n"))
+                .collect();
+            log.push_str("E   UserWarning: the data is old\n");
+            let (r, _) = c.compress_with_store(&log, 1.0, Some(&store));
+            assert_eq!(r.compressed != log, drops, "{tests} tests");
+            assert_eq!(r.cache_key.is_some(), drops, "{tests} tests");
         }
     }
 }

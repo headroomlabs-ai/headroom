@@ -114,14 +114,14 @@ fn disabled_arms_route_to_no_op_others_unaffected() {
 
     // (d) An arm NOT named in the list still compresses: build output
     // routes to LogCompressor as usual, proving the switch is selective
-    // rather than a global off.
+    // rather than a global off. Long enough to clear `MIN_DROPPED_BYTES`.
     let logs = "\
 ERROR src/main.rs:42 connection refused
 WARN  src/pool.rs:17 retrying in 250ms
 ERROR src/main.rs:42 connection refused
 WARN  src/pool.rs:17 retrying in 500ms
 "
-    .repeat(40);
+    .repeat(100);
     let out = dispatch(&body_with_tool_result(&logs).0);
     let manifest = match &out {
         LiveZoneOutcome::Modified { manifest, .. } => manifest,

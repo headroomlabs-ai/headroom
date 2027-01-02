@@ -612,7 +612,7 @@ def test_router_invalidates_cached_marker_when_store_cleared():
 
     custom_store = CompressionStore(max_entries=4, backend=InMemoryBackend())
     router = ContentRouter(ContentRouterConfig())
-    text = "\n".join(f"2026-01-01 12:00:{i % 60:02d} INFO custom {i}" for i in range(251))
+    text = "\n".join(f"2026-01-01 12:00:{i % 60:02d} INFO custom {i}" for i in range(600))
     msgs = [{"role": "tool", "tool_call_id": "t1", "content": text}]
 
     tokenizer = Tokenizer(EstimatingTokenCounter())
@@ -621,7 +621,7 @@ def test_router_invalidates_cached_marker_when_store_cleared():
     cache_key = router._content_cache_key(text, bias=1.0, context="", gated=True)
     router._cache.put(
         cache_key,
-        f"[251 lines compressed. Retrieve more: hash={stored_key}]",
+        f"[600 lines compressed. Retrieve more: hash={stored_key}]",
         0.1,
         "log",
         marker_hashes=(stored_key,),

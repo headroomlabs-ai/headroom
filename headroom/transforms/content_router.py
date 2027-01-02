@@ -2543,10 +2543,10 @@ def content_cache_key(
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
 # "json-text-fold": long text inside JSON goes through the exact folds.
-# "search-keeps-small": a search drops matches only when that removes enough.
+# "small-cuts-skipped": a search or log drops lines only when that removes enough.
 _ROUTING_POLICY_REVISION = (
     "code-never-kompress,whole-clocks,csv-schema-v3,split-beats-fold,rust-lossless,"
-    "json-text-fold,search-keeps-small"
+    "json-text-fold,small-cuts-skipped"
 )
 
 
@@ -7036,8 +7036,11 @@ class ContentRouter(Transform):
         if self._log_compressor is None:
             try:
                 from .log_compressor import LogCompressor, LogCompressorConfig
+                from .search_compressor import MIN_DROPPED_BYTES
 
-                cfg = self.config.log_compressor or LogCompressorConfig()
+                cfg = self.config.log_compressor or LogCompressorConfig(
+                    min_dropped_bytes=MIN_DROPPED_BYTES
+                )
                 cfg = replace(cfg, enable_ccr=self.config.ccr_inject_marker)
                 self._log_compressor = LogCompressor(cfg)
             except ImportError:
