@@ -10,6 +10,7 @@ import pytest
 
 from headroom.proxy.handlers import openai as openai_handler
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
+from headroom.tokenizers import get_tokenizer
 from headroom.transforms.compression_units import UnitCompressionResult
 from headroom.transforms.content_router import (
     CompressionStrategy,
@@ -312,6 +313,7 @@ def test_openai_responses_adapter_batches_small_outputs_once():
     router.compress = MethodType(compress, router)
     handler = _handler_with_router(router)
     payload = {
+        "previous_response_id": "resp_1",  # only new items, never sent before
         "model": "gpt-5",
         "input": [
             {
@@ -356,6 +358,7 @@ def test_openai_responses_adapter_batches_small_array_parts_without_touching_ima
     handler = _handler_with_router(router)
     image_part = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
     payload = {
+        "previous_response_id": "resp_1",  # only new items, never sent before
         "model": "gpt-5",
         "input": [
             {
@@ -1317,6 +1320,7 @@ def test_openai_responses_adapter_batches_small_tool_outputs_before_floor():
     assert sum(len(o.encode("utf-8")) for o in outputs) >= floor
 
     payload = {
+        "previous_response_id": "resp_1",  # only new items, never sent before
         "model": "gpt-5",
         "input": [
             {
@@ -1810,3 +1814,41 @@ def test_openai_responses_adapter_historical_user_follows_compress_user_messages
     assert new_payload["input"][0]["content"][0]["text"] == (expected_user_text or historical_text)
     assert new_payload["input"][1]["output"] == "compressed history"
     assert new_payload["input"][2]["content"][0]["text"] == current_text
+
+
+def _shell_turns(*turns: tuple[str, str]) -> dict:
+    items: list[dict] = []
+    for n, (command, output) in enumerate(turns):
+        call = {"type": "function_call", "call_id": f"c{n}", "name": "shell"}
+        items.append({**call, "arguments": json.dumps({"command": command})})
+        items.append({"type": "function_call_output", "call_id": f"c{n}", "output": output})
+    return {"model": "gpt-5", "input": items}
+
+
+def _sent_outputs(payload: dict) -> list[str]:
+    handler = _handler_with_router(ContentRouter())
+    handler.openai_provider = SimpleNamespace(get_token_counter=get_tokenizer)
+    sent, *_ = handler._compress_openai_responses_live_text_units_with_router(
+        payload, model="gpt-5", request_id="req_small"
+    )
+    return [i["output"] for i in sent["input"] if i["type"] == "function_call_output"]
+
+
+def test_small_output_keeps_its_bytes_when_a_later_turn_adds_another():
+    search = "\n".join(f"src/app/handlers.py:{n}: call {n}" for n in range(1, 12))
+    first = ("rg -n call src", search)
+    alone = _sent_outputs(_shell_turns(first))
+    later = _sent_outputs(_shell_turns(first, ("rg -n call lib", search.replace("src", "lib"))))
+    assert later[0] == alone[0]
+
+
+def test_small_file_read_keeps_its_bytes():
+    source = "items = [\n" + "    None,\n" * 10 + "]\n"
+    assert _sent_outputs(_shell_turns(("cat items.py", source))) == [source]
+
+
+def test_small_output_of_a_tool_that_may_read_files_keeps_its_bytes():
+    source = "items = [\n" + "    None,\n" * 10 + "]\n"
+    payload = _shell_turns(("unused", source))
+    payload["input"][0].update(name="mcp__fs__read_text_file", arguments='{"path": "a.py"}')
+    assert _sent_outputs(payload) == [source]

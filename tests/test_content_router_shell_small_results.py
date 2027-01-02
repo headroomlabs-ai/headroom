@@ -205,13 +205,13 @@ def _route_text_block(tool_name: str, tool_output: str) -> TransformResult:
 
 def _ls_output(rows: int = 18) -> str:
     files = "\n".join(
-        f"-rw-r--r--  1 user  staff  {1000 + i:>6} Oct 22 09:{i:02d} report_{i:02d}_final_v2.md"
+        f"file          1 user  staff  {1000 + i:>6} Oct 22 09:{i:02d} report_{i:02d}_final_v2.md"
         for i in range(rows)
     )
     return (
         "total 128\n"
-        "drwxr-xr-x  12 user  staff    384 Oct 22 09:26 .\n"
-        "drwxr-xr-x   5 user  staff    160 Oct 22 09:25 ..\n"
+        "folder       12 user  staff    384 Oct 22 09:26 .\n"
+        "folder        5 user  staff    160 Oct 22 09:25 ..\n"
         f"{files}\n"
     )
 

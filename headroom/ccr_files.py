@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ _MAX_BYTES = 512 * 1024 * 1024
 CLEANUP_INTERVAL_SECONDS = 300
 # Starts the hint that replaces a tool result whose original went to a file.
 FILE_HINT_PREFIX = "Read full output: "
+SAME_FILE_HINT = "[cut, in the same file]"
 _SESSION = re.compile(r"\.ccr-session-[0-9a-f]{64}")
 # Request tasks propagate this through the proxy's compression executors.
 _session: ContextVar[tuple[Path, str] | None] = ContextVar("ccr_file_session", default=None)
@@ -63,7 +65,7 @@ async def bind_http_file_session(proxy: Any, request: Any) -> None:
 
 async def bind_file_session(proxy: Any, session_id: str | None) -> None:
     """Renew even on turns where all compressed output is in a frozen prefix."""
-    files = getattr(proxy, "file_retrieval", None)
+    files = saved_files(proxy)
     _turn_files.set(set() if isinstance(files, FileRetrieval) and not session_id else None)
     if not isinstance(files, FileRetrieval) or not session_id:
         _session.set(None)
@@ -73,9 +75,22 @@ async def bind_file_session(proxy: Any, session_id: str | None) -> None:
     await asyncio.to_thread(files.renew, name)
 
 
-def file_retrieval_requested() -> bool:
+def _mode_is(wanted: str) -> bool:
     mode = os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower()
-    return mode == "file" and persistence_allowed("CCR files")
+    return mode == wanted and persistence_allowed("CCR files")
+
+
+def file_retrieval_requested() -> bool:
+    return _mode_is("file")
+
+
+def file_fallback_requested() -> bool:
+    return _mode_is("auto")
+
+
+def saved_files(proxy: Any) -> FileRetrieval | None:
+    """Where ``proxy`` keeps originals as files, for every request or only as a fallback."""
+    return getattr(proxy, "file_retrieval", None) or getattr(proxy, "file_fallback", None)
 
 
 @dataclass(frozen=True)
@@ -88,8 +103,15 @@ class FileRetrieval:
 
     @classmethod
     def from_env(cls) -> FileRetrieval | None:
-        if not file_retrieval_requested():
-            return None
+        return cls._configured() if file_retrieval_requested() else None
+
+    @classmethod
+    def fallback_from_env(cls) -> FileRetrieval | None:
+        """``auto``: files only for a request that offers no retrieval tool."""
+        return cls._configured() if file_fallback_requested() else None
+
+    @classmethod
+    def _configured(cls) -> FileRetrieval:
         from headroom.proxy.helpers import COMPRESSION_CACHE_TTL_SECONDS
 
         root = Path(os.getenv("HEADROOM_CCR_FILE_DIR") or workspace_dir() / "ccr-files")
@@ -390,8 +412,32 @@ class FileRetrieval:
             except (OSError, ValueError):
                 # Unreadable storage, or pinned files leave no room for this one.
                 return original
-        rendered = _MARKER.sub(lambda _: self._hint(path), compressed)
+        # Every cut of one result has the same original, so its long path is named once.
+        hints = chain([self._hint(path)], repeat(SAME_FILE_HINT))
+        rendered = _MARKER.sub(lambda _: next(hints), compressed)
         return rendered if len(rendered) < len(original) else original
+
+    def responses_output(self, before: Any, after: Any) -> Any:
+        """A shortened Responses tool output that names its file instead of a retrieval hash."""
+        if not (isinstance(before, dict) and isinstance(after, dict)):
+            return after
+        old, new = before.get("output"), after.get("output")
+        if isinstance(old, str) and isinstance(new, str):
+            return {**after, "output": self.render(old, new)}
+        if not (isinstance(old, list) and isinstance(new, list) and len(old) == len(new)):
+            return after
+        return {
+            **after,
+            "output": [
+                {**b, "text": self.render(a["text"], b["text"])}
+                if isinstance(a, dict)
+                and isinstance(b, dict)
+                and isinstance(a.get("text"), str)
+                and isinstance(b.get("text"), str)
+                else b
+                for a, b in zip(old, new, strict=True)
+            ],
+        }
 
     def message(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         if before == after:
