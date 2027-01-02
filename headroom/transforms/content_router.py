@@ -5758,13 +5758,15 @@ class ContentRouter(Transform):
         # low-value tail to the lossy compressor (Kompress; CCR-marked and thus
         # recoverable when markers are on). The split only checks itself against
         # `compact_lossless` of the block, which can be weaker than the STAGE 0
-        # fold (a search fold of clock rows), so it is adopted only when it has
-        # fewer tokens than the fold; otherwise we keep the fold below. DIFF is
+        # fold (a search fold of clock rows), so it is adopted only when it beats
+        # the fold by the margin every lossy layer needs; a split that saves next
+        # to nothing would keep the log/search compressor below from running. DIFF is
         # excluded — Kompressing hunks breaks `git apply`. Below the lossy size
         # floor the split is skipped like the other lossy layers: its tail goes
         # through Kompress, and such a block is admitted only for its fold.
         if (
             self.config.relevance_split
+            and _lossless_stage  # the re-entry below is for the compressor; the split was judged
             and strategy in (CompressionStrategy.LOG, CompressionStrategy.SEARCH)
             and not _BELOW_LOSSY_FLOOR.get()
         ):
@@ -5773,7 +5775,8 @@ class ContentRouter(Transform):
                 split = self._relevance_split_compress(content, kind, context)
             if (
                 split is not None
-                and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(_ll_content)
+                and (split_tokens := _estimate_tokens(split))
+                <= _estimate_tokens(_ll_content) * (1 - self._lossy_min_extra_savings)
                 and keep_deferred(held)
             ):
                 return (
