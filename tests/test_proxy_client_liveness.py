@@ -6,6 +6,7 @@ source of truth rather than two independently-decaying ones.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from headroom import proxy_client_liveness as liveness
@@ -29,6 +30,13 @@ def test_identity_mismatch_conservative_false_for_legacy_record():
 def test_identity_mismatch_conservative_false_for_wrong_types():
     assert liveness.identity_mismatch(123, "not-a-number", os.getpid()) is False
     assert liveness.identity_mismatch("psutil", "not-a-number", os.getpid()) is False
+    assert liveness.identity_mismatch("psutil", True, os.getpid()) is False
+    assert liveness.identity_mismatch("psutil", False, os.getpid()) is False
+
+
+def test_identity_mismatch_conservative_false_for_non_finite_timestamp():
+    for bad in (math.inf, -math.inf, math.nan):
+        assert liveness.identity_mismatch("psutil", bad, os.getpid()) is False
 
 
 def test_identity_mismatch_false_when_identity_matches_self():
@@ -70,3 +78,9 @@ def test_marker_pid_reused_false_when_recorded_identity_matches_self(tmp_path):
         encoding="utf-8",
     )
     assert liveness.marker_pid_reused(marker, os.getpid()) is False
+
+
+def test_identity_mismatch_false_for_huge_int_overflow(monkeypatch):
+    monkeypatch.setattr(liveness, "proc_identity", lambda pid: ("proc", 100.0))
+    assert liveness.identity_mismatch("psutil", 10**400, 1) is False
+    assert liveness.identity_mismatch("proc", 10**400, 1) is False
