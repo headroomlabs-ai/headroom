@@ -24,6 +24,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -63,6 +64,12 @@ _MAX_REPORTED_UNREADABLE = 1000
 # hammering a still-broken path on every call.
 _REOPEN_BACKOFF_INITIAL = 1.0
 _REOPEN_BACKOFF_MAX = 60.0
+#: How long an operation waits on another writer's lock (``busy_timeout``).
+_BUSY_TIMEOUT_MS = 5000
+#: The same wait for a reopen. It runs inline in whatever read or write found
+#: the retry due, possibly on the event loop, so it gives up quickly and the
+#: store stays down until the next attempt instead of stalling the caller.
+_REOPEN_BUSY_TIMEOUT_MS = 250
 
 
 class StoreUnavailableError(sqlite3.OperationalError):
@@ -71,6 +78,137 @@ class StoreUnavailableError(sqlite3.OperationalError):
     Subclasses ``sqlite3.OperationalError`` so every existing
     ``except sqlite3.DatabaseError`` path degrades it to a miss.
     """
+
+
+def is_lock_error(error: BaseException) -> bool:
+    """``database is locked`` (SQLITE_BUSY/LOCKED) or ``locking protocol``
+    (SQLITE_PROTOCOL): another process holds the file. Transient, unlike a
+    permission or path error, so opening it again later can succeed."""
+    msg = str(error).lower()
+    return "locked" in msg or "locking protocol" in msg
+
+
+#: Deletes kept for a store that could not run them; past this many, see
+#: :meth:`PendingInvalidations.add`.
+MAX_PENDING_INVALIDATIONS = 4096
+#: A queued delete that still cannot run is retried after this many seconds,
+#: doubling per failure up to the cap.
+_FLUSH_BACKOFF_INITIAL = 1.0
+_FLUSH_BACKOFF_MAX = 60.0
+
+
+class PendingInvalidations:
+    """Deletes (of one key, a key prefix, or everything) that a store could not
+    run because it was down or its file was write-locked.
+
+    Each is kept with a ``bound``: the last value of the rows' write-time column
+    (``stamp_col``) it may remove. The bound is what tells the row the delete was
+    asked about from a row written later, by this process or another: the later
+    row has a newer stamp, so the delete, when it runs, does not remove it, and
+    :meth:`masks` does not hide it while the delete waits. The column must be set
+    only when a value is written, never by a refresh. A row with no stamp (a file
+    an older release wrote) counts as older than any bound.
+
+    Bounded: past :data:`MAX_PENDING_INVALIDATIONS`, or after a clear, it
+    collapses to one delete of everything up to the bound. What the file holds
+    may include a value that was deleted, and a cold cache is safe where a stale
+    hit is not.
+    """
+
+    def __init__(self, table: str, key_col: str, stamp_col: str) -> None:
+        self._table, self._key_col, self._stamp_col = table, key_col, stamp_col
+        self._keys: dict[str, float] = {}
+        self._prefixes: dict[str, float] = {}
+        self._all: float | None = None
+        self._retry_at = 0.0
+        self._backoff = _FLUSH_BACKOFF_INITIAL
+
+    def __len__(self) -> int:
+        return len(self._keys) + len(self._prefixes) + (self._all is not None)
+
+    def add(self, kind: str, value: str, bound: float) -> None:
+        """Queue a delete: ``kind`` is ``"key"``, ``"prefix"`` or ``"all"``."""
+        known = self._keys if kind == "key" else self._prefixes
+        if kind == "all" or (len(self) >= MAX_PENDING_INVALIDATIONS and value not in known):
+            self._keys.clear()
+            self._prefixes.clear()
+            self._all = bound
+        else:
+            known[value] = max(bound, known.get(value, bound))
+
+    def masks(self, key: str, stamp: float | None) -> bool:
+        """Whether a row is one a queued delete will remove, so readers must not see it."""
+        if stamp is None:
+            return self.covers(key)
+        if self._all is not None and stamp <= self._all:
+            return True
+        if stamp <= self._keys.get(key, -1.0):
+            return True
+        return any(stamp <= b for p, b in self._prefixes.items() if key.startswith(p))
+
+    def covers(self, key: str) -> bool:
+        return (
+            self._all is not None
+            or key in self._keys
+            or any(key.startswith(p) for p in self._prefixes)
+        )
+
+    def statements(self) -> list[tuple[str, tuple[object, ...]]]:
+        t, k = self._table, self._key_col
+        s = self._stamp_col
+        older = f"({s} IS NULL OR {s} <= ?)"
+        out: list[tuple[str, tuple[object, ...]]] = []
+        if self._all is not None:
+            out.append((f"DELETE FROM {t} WHERE {older}", (self._all,)))
+        out += [
+            (f"DELETE FROM {t} WHERE {k} = ? AND {older}", (v, b)) for v, b in self._keys.items()
+        ]
+        out += [
+            (f"DELETE FROM {t} WHERE substr({k}, 1, ?) = ? AND {older}", (len(v), v, b))
+            for v, b in self._prefixes.items()
+        ]
+        return out
+
+    def clear(self) -> None:
+        self._keys.clear()
+        self._prefixes.clear()
+        self._all = None
+        self._retry_at = 0.0
+        self._backoff = _FLUSH_BACKOFF_INITIAL
+
+    def failed(self) -> None:
+        """A run just failed: the next try waits out the backoff (once per slot)."""
+        if time.monotonic() >= self._retry_at:
+            self._retry_at = time.monotonic() + self._backoff
+            self._backoff = min(self._backoff * 2, _FLUSH_BACKOFF_MAX)
+
+    def flush(self, conn: sqlite3.Connection, run: Callable[[], None], timeout_ms: int) -> None:
+        """Run the queue (``run`` applies it and clears it) on an open connection.
+
+        Only when the backoff allows, and waiting at most ``timeout_ms`` for the
+        lock, so a read that finds a retry due is held up briefly, once, and the
+        ones after it not at all. A lock that is still held keeps the queue and
+        doubles the wait; any other error is raised.
+        """
+        if not len(self) or time.monotonic() < self._retry_at:
+            return
+        previous = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        try:
+            run()
+        except sqlite3.OperationalError as e:
+            if not is_lock_error(e):
+                raise
+            self.failed()
+            logger.warning(
+                "%s: %d delete(s) still waiting for the write lock (%s); next try in %.0fs.",
+                self._table,
+                len(self),
+                e,
+                max(self._retry_at - time.monotonic(), 0.0),
+            )
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={previous}")
 
 
 def default_db_path() -> Path:
@@ -106,9 +244,29 @@ class SQLiteBackend:
         self._unreadable_warned = WarnOnce(
             _MAX_REPORTED_UNREADABLE, "unreadable CCR SQLite entries"
         )
-        self._conn: sqlite3.Connection | None = self._open()
         self._reopen_backoff = _REOPEN_BACKOFF_INITIAL
         self._next_reopen_at = 0.0
+        self._conn: sqlite3.Connection | None = None
+        # Deletes and clears the file did not take (store down, or its write lock
+        # held); see PendingInvalidations.
+        self._pending = PendingInvalidations("ccr_entries", "hash", "created_at")
+        try:
+            self._conn = self._open()
+        except sqlite3.OperationalError as e:
+            if not is_lock_error(e):
+                raise
+            # Another process holds the file (typically the previous revision
+            # during a rolling deploy). Start down and let ``_connection()``
+            # retry with backoff instead of giving up on disk for the life of
+            # the process; writes report False meanwhile, so producers keep
+            # their originals.
+            logger.warning(
+                "CCR SQLite store %s is locked by another process (%s); starting "
+                "without it and retrying the open with backoff.",
+                self._path,
+                e,
+            )
+            self._schedule_reopen(time.monotonic())
 
     @staticmethod
     def _ensure_private(path: Path) -> None:
@@ -124,28 +282,36 @@ class SQLiteBackend:
         """
         ensure_private_file(path, what="CCR store")
 
-    def _open(self) -> sqlite3.Connection:
+    def _open(self, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> sqlite3.Connection:
         self._ensure_private(self._path)
         conn = sqlite3.connect(self._path, check_same_thread=False)
-        # Wait for competing writers instead of failing with SQLITE_BUSY —
-        # multiple proxy workers share this file, and writes are frequent
-        # but tiny, so contention resolves in milliseconds.
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        # Without this a DELETE only unlinks the row: the original's bytes stay
-        # in the file's free pages. Per-connection, so it covers every delete.
-        conn.execute("PRAGMA secure_delete=ON")
-        conn.executescript(_SCHEMA)
-        # Startup hygiene: expired rows are only purged opportunistically
-        # on writes, so a quiet store could otherwise hold expired
-        # originals (which may contain sensitive tool output) on disk
-        # indefinitely. Sweep them on every open.
-        conn.execute(
-            "DELETE FROM ccr_entries WHERE created_at + ttl < ?",
-            (time.time(),),
-        )
-        conn.commit()
+        try:
+            # Wait for competing writers instead of failing with SQLITE_BUSY —
+            # multiple proxy workers share this file, and writes are frequent
+            # but tiny, so contention resolves in milliseconds.
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            # Without this a DELETE only unlinks the row: the original's bytes stay
+            # in the file's free pages. Per-connection, so it covers every delete.
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.executescript(_SCHEMA)
+            # Startup hygiene: expired rows are only purged opportunistically
+            # on writes, so a quiet store could otherwise hold expired
+            # originals (which may contain sensitive tool output) on disk
+            # indefinitely. Sweep them on every open.
+            conn.execute(
+                "DELETE FROM ccr_entries WHERE created_at + ttl < ?",
+                (time.time(),),
+            )
+            self._apply_pending(conn)
+            conn.commit()
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        except BaseException:
+            # Close a half-set-up handle now, not at GC: a locked store is
+            # retried with backoff, and each failed open would leak one.
+            conn.close()
+            raise
         # Originals can contain sensitive tool output (file contents,
         # command output) — keep the database private to the user.
         for suffix in ("", "-wal", "-shm"):
@@ -165,19 +331,46 @@ class SQLiteBackend:
         to the producer.
         """
         if self._conn is not None:
-            return self._conn
+            conn = self._conn
+            self._pending.flush(conn, lambda: self._apply_pending(conn), _REOPEN_BUSY_TIMEOUT_MS)
+            return conn
         now = time.monotonic()
         if now < self._next_reopen_at:
             raise StoreUnavailableError(f"CCR SQLite store {self._path} is unavailable")
         try:
-            self._conn = self._open()
+            self._conn = self._open(_REOPEN_BUSY_TIMEOUT_MS)
         except Exception as e:  # noqa: BLE001 - any open failure keeps the store down
-            self._schedule_reopen(now)
+            delay = self._reopen_backoff
+            # From when the open gave up, not when it started: it can wait out
+            # busy_timeout first, which would leave a deadline already past.
+            self._schedule_reopen(time.monotonic())
+            logger.warning(
+                "CCR SQLite store %s reopen failed (%s); next attempt in %.0fs.",
+                self._path,
+                e,
+                delay,
+            )
             raise StoreUnavailableError(f"CCR SQLite store {self._path} reopen failed: {e}") from e
         self._reopen_backoff = _REOPEN_BACKOFF_INITIAL
         self._next_reopen_at = 0.0
         logger.warning("CCR SQLite store %s reopened; storage is available again.", self._path)
         return self._conn
+
+    def _apply_pending(self, conn: sqlite3.Connection) -> None:
+        if not len(self._pending):
+            return
+        try:
+            for sql, args in self._pending.statements():
+                conn.execute(sql, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        self._pending.clear()
+
+    def _forget(self, kind: str, value: str, asked: float) -> None:
+        self._pending.add(kind, value, asked)
+        self._pending.failed()
 
     def _schedule_reopen(self, now: float) -> None:
         self._next_reopen_at = now + self._reopen_backoff
@@ -199,6 +392,13 @@ class SQLiteBackend:
     def _handle_db_error(self, error: sqlite3.DatabaseError, op: str) -> None:
         """Corruption → fail closed (loud). Anything else (busy/locked/io) →
         log and treat the operation as a miss; never destroy data."""
+        if self._conn is not None:
+            # A write that failed leaves the implicit transaction open; the next
+            # read would pin its snapshot, and stay blind to other workers' commits.
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
         if isinstance(error, StoreUnavailableError):
             logger.warning(
                 "CCR SQLite %s skipped: %s (nothing was read or persisted; "
@@ -304,11 +504,13 @@ class SQLiteBackend:
             try:
                 conn = self._connection()
                 row = conn.execute(
-                    "SELECT entry_json FROM ccr_entries WHERE hash = ?",
+                    "SELECT entry_json, created_at FROM ccr_entries WHERE hash = ?",
                     (hash_key,),
                 ).fetchone()
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, f"get {safe_id(hash_key)}")
+                return None
+            if row is not None and self._pending.masks(hash_key, row[1]):
                 return None
         if row is None:
             return None
@@ -357,7 +559,11 @@ class SQLiteBackend:
         return True
 
     def delete(self, hash_key: str) -> bool:
+        """Delete ``hash_key``. A delete the file does not take is kept and run
+        later; until then the row is hidden from readers (see
+        :class:`PendingInvalidations`)."""
         with self._lock:
+            asked = time.time()
             try:
                 conn = self._connection()
                 cur = conn.execute(
@@ -367,7 +573,29 @@ class SQLiteBackend:
                 conn.commit()
                 return cur.rowcount > 0
             except sqlite3.DatabaseError as e:
+                self._forget("key", hash_key, asked)
                 self._handle_db_error(e, f"delete {safe_id(hash_key)}")
+                return False
+
+    def delete_expired(self, hash_key: str) -> bool:
+        """Delete ``hash_key`` only if its row is expired when the delete runs.
+
+        The caller saw the entry expired some time ago; another worker may have
+        stored the same original since (same hash), and that row must stay. Not
+        queued when the file does not take it: the row is expired already, and
+        the purge (on open, and on writes) removes it.
+        """
+        with self._lock:
+            try:
+                conn = self._connection()
+                cur = conn.execute(
+                    "DELETE FROM ccr_entries WHERE hash = ? AND created_at + ttl < ?",
+                    (hash_key, time.time()),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            except sqlite3.DatabaseError as e:
+                self._handle_db_error(e, f"delete_expired {safe_id(hash_key)}")
                 return False
 
     def available(self) -> bool:
@@ -398,45 +626,52 @@ class SQLiteBackend:
             try:
                 conn = self._connection()
                 row = conn.execute(
-                    "SELECT 1 FROM ccr_entries WHERE hash = ? AND created_at + ttl >= ?",
+                    "SELECT created_at FROM ccr_entries WHERE hash = ? AND created_at + ttl >= ?",
                     (hash_key, time.time()),
                 ).fetchone()
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, f"live {safe_id(hash_key)}")
                 return None
-        return row is not None
+            return row is not None and not self._pending.masks(hash_key, row[0])
 
     def exists(self, hash_key: str) -> bool:
         with self._lock:
             try:
                 conn = self._connection()
                 row = conn.execute(
-                    "SELECT 1 FROM ccr_entries WHERE hash = ?",
+                    "SELECT created_at FROM ccr_entries WHERE hash = ?",
                     (hash_key,),
                 ).fetchone()
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, f"exists {safe_id(hash_key)}")
                 return False
-        return row is not None
+            return row is not None and not self._pending.masks(hash_key, row[0])
 
     def clear(self) -> None:
         with self._lock:
+            asked = time.time()
             try:
                 conn = self._connection()
                 conn.execute("DELETE FROM ccr_entries")
                 conn.commit()
             except sqlite3.DatabaseError as e:
+                self._forget("all", "", asked)
                 self._handle_db_error(e, "clear")
+
+    def _count(self, conn: sqlite3.Connection) -> int:
+        """Rows readers may see; caller holds ``_lock``."""
+        if not len(self._pending):
+            return int(conn.execute("SELECT COUNT(*) FROM ccr_entries").fetchone()[0])
+        rows = conn.execute("SELECT hash, created_at FROM ccr_entries").fetchall()
+        return sum(not self._pending.masks(h, c) for h, c in rows)
 
     def count(self) -> int:
         with self._lock:
             try:
-                conn = self._connection()
-                row = conn.execute("SELECT COUNT(*) FROM ccr_entries").fetchone()
+                return self._count(self._connection())
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "count")
                 return 0
-        return int(row[0])
 
     def external_revision(self) -> int | None:
         """Return a token that changes when another connection commits."""
@@ -453,22 +688,25 @@ class SQLiteBackend:
         with self._lock:
             try:
                 conn = self._connection()
-                rows = conn.execute("SELECT hash FROM ccr_entries").fetchall()
+                rows = conn.execute("SELECT hash, created_at FROM ccr_entries").fetchall()
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "keys")
                 return []
-        return [r[0] for r in rows]
+            return [h for h, c in rows if not self._pending.masks(h, c)]
 
     def items(self) -> list[tuple[str, CompressionEntry]]:
         with self._lock:
             try:
                 conn = self._connection()
-                rows = conn.execute("SELECT hash, entry_json FROM ccr_entries").fetchall()
+                rows = conn.execute(
+                    "SELECT hash, entry_json, created_at FROM ccr_entries"
+                ).fetchall()
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "items")
                 return []
+            rows = [r for r in rows if not self._pending.masks(r[0], r[2])]
         out: list[tuple[str, CompressionEntry]] = []
-        for hash_key, raw in rows:
+        for hash_key, raw, _ in rows:
             entry = self._entry_from_json(raw, hash_key)
             if entry is not None:
                 out.append((hash_key, entry))
@@ -478,17 +716,17 @@ class SQLiteBackend:
         with self._lock:
             try:
                 conn = self._connection()
-                count_row = conn.execute("SELECT COUNT(*) FROM ccr_entries").fetchone()
+                entry_count = self._count(conn)
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "stats")
-                count_row = (0,)
+                entry_count = 0
         try:
             bytes_used = self._path.stat().st_size
         except OSError:
             bytes_used = 0
         return {
             "backend_type": "sqlite",
-            "entry_count": int(count_row[0]),
+            "entry_count": entry_count,
             "bytes_used": bytes_used,
             "db_path": str(self._path),
         }

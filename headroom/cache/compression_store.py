@@ -64,6 +64,9 @@ CCR_MEMORY_MAX_MB_ENV = "HEADROOM_CCR_MEMORY_MAX_MB"
 DEFAULT_CCR_MEMORY_MAX_MB = 256
 
 _RETRIEVAL_LOG_PREVIEW_CHARS = 4096
+# How long after a refused write the held-back imported entries wait before
+# the next read or write offers them to the backend again.
+DEFERRED_RETRY_SECONDS = 5.0
 # Previews carry verbatim tool-result content (post-redaction) — source code,
 # credentials the redactor does not recognize, customer data. That is not
 # something the always-on runtime log should hold, so previews are OFF unless
@@ -315,6 +318,17 @@ class CompressionStore:
         self._own_totals = [0, 0, 0]
         self._backend_revision = self._read_backend_revision()
         self._write_seq: int = 0
+        # Imported entries a local backend refused (a SQLite file another
+        # process holds): served from here, exported with the rest, and written
+        # back once the backend accepts writes again. Never used for a shared
+        # store (Redis): another replica could not see them, so its import fails.
+        # Dict ops are atomic under the GIL.
+        self._deferred: dict[str, CompressionEntry] = {}
+        # Held while a batch is imported or replayed: store() calls made by that
+        # batch then skip their own replay, so an outage costs one write attempt
+        # per entry instead of one per entry per held entry.
+        self._deferred_retry = threading.Lock()
+        self._deferred_next_try = 0.0  # time.monotonic() before which no replay starts
 
     @property
     def write_seq(self) -> int:
@@ -460,8 +474,12 @@ class CompressionStore:
             return hash_key
         return self._admit(entry)
 
-    def _admit(self, entry: CompressionEntry) -> str:
-        """Make room for ``entry`` and keep it; ``StorageError`` when there is none."""
+    def _admit(self, entry: CompressionEntry, *, evict_live: bool = True) -> str:
+        """Make room for ``entry`` and keep it; ``StorageError`` when there is none.
+
+        ``evict_live=False`` only clears expired entries: a full store refuses
+        instead of dropping a live one (a replayed original never displaces one).
+        """
         hash_key = entry.hash
         original = entry.original_content
         compressed = entry.compressed_content
@@ -472,6 +490,7 @@ class CompressionStore:
         # This ensures feedback from entries about to be evicted is captured.
         if self._enable_feedback:
             self.process_pending_feedback()
+        self._retry_deferred()
 
         with self._lock:
             # Decide whether this is a NEW key before evicting. Evicting to make
@@ -515,10 +534,13 @@ class CompressionStore:
             ):
                 # A longer re-store needs byte room, not a new slot. The expiry
                 # sweep may delete the old entry, so look it up again.
-                kept_pinned = self._evict_if_needed(size, replacing=hash_key)
+                kept_pinned = self._evict_if_needed(size, replacing=hash_key, evict_live=evict_live)
                 existing = self._backend.get(hash_key)
             if existing is None and not self._backend_expires_entries:
-                kept_pinned = self._evict_if_needed(size) or kept_pinned
+                kept_pinned = self._evict_if_needed(size, evict_live=evict_live) or kept_pinned
+            if not evict_live and (existing is None or size > entry_bytes(existing)):
+                if self._over_capacity(size, replacing=hash_key):
+                    raise StorageError(f"CCR store is full; not restoring hash={hash_key}")
             if (
                 kept_pinned
                 and (existing is None or size > entry_bytes(existing))
@@ -601,6 +623,23 @@ class CompressionStore:
         deadline = time.time() + seconds
         renewed = 0
         for hash_key in dict.fromkeys(hash_keys):
+            if hash_key in self._deferred:
+                # Held in memory until the backend takes it. The replay lock keeps
+                # a write-back from persisting the old expiry after this one.
+                with self._deferred_retry:
+                    held = self._deferred.get(hash_key)
+                    if held is not None:
+                        if not held.is_expired() and self._expiration_time(held) < deadline:
+                            self._deferred[hash_key] = replace(
+                                held,
+                                created_at=time.time(),
+                                ttl=max(held.ttl, math.ceil(seconds)),
+                                retrieval_count=0,
+                                search_queries=[],
+                                last_accessed=None,
+                            )
+                            renewed += 1
+                        continue
             with self._lock:
                 entry = self._backend.get(hash_key)
             if entry is None or entry.is_expired() or self._expiration_time(entry) >= deadline:
@@ -643,14 +682,15 @@ class CompressionStore:
         Returns:
             CompressionEntry if found and not expired, None otherwise.
         """
+        self._retry_deferred()
         with self._lock:
-            entry = self._backend.get(hash_key)
+            entry = self._lookup(hash_key)
 
             if entry is None:
                 return None
 
             if entry.is_expired():
-                self._backend.delete(hash_key)
+                self._delete_expired(hash_key)
                 # CRITICAL FIX: Track stale heap entry
                 self._mark_heap_entries_stale()
                 return None
@@ -665,7 +705,8 @@ class CompressionStore:
             # resends the original; retrieval events below stay per process.
             if self._backend_expires_entries:
                 self._own_totals[2] += 1
-            else:
+            elif self._deferred.get(hash_key) is not entry:
+                # A held original is written back by the replay, which checks for room.
                 self._backend.set(hash_key, entry)
 
             # Log retrieval event
@@ -715,14 +756,15 @@ class CompressionStore:
         Returns:
             Dict with metadata if found and not expired, None otherwise.
         """
+        self._retry_deferred()
         with self._lock:
-            entry = self._backend.get(hash_key)
+            entry = self._lookup(hash_key)
 
             if entry is None:
                 return None
 
             if entry.is_expired():
-                self._backend.delete(hash_key)
+                self._delete_expired(hash_key)
                 self._mark_heap_entries_stale()
                 return None
 
@@ -795,15 +837,16 @@ class CompressionStore:
         Returns:
             True if the entry exists and is not expired.
         """
+        self._retry_deferred()
         with self._lock:
-            entry = self._backend.get(hash_key)
+            entry = self._lookup(hash_key)
             if entry is None:
                 return False
             if entry.is_expired():
                 # LOW FIX #20: Only delete if explicitly requested
                 # This makes exists() a pure check by default
                 if clean_expired:
-                    self._backend.delete(hash_key)
+                    self._delete_expired(hash_key)
                     # CRITICAL FIX: Track stale heap entry
                     self._mark_heap_entries_stale()
                 return False
@@ -820,13 +863,22 @@ class CompressionStore:
         ``get`` fallback asks ``available`` after the lookups, so its state
         reflects whether they actually reached the store.
 
+        An original that :meth:`import_entries` is holding back counts as live
+        until the backend has accepted it: it is still served by ``retrieve``,
+        so a probe that reopens the backend and finds no row must not report
+        it missing.
+
         Inside a compression pass, keys found live are pinned
         (:func:`pin_request_entries`): the caller is about to reuse their
         markers, so later writes in the pass must not evict them.
         """
         hash_keys = list(hash_keys)
+        self._retry_deferred()
         with self._lock:
             for hash_key in hash_keys:
+                held = self._deferred.get(hash_key)
+                if held is not None and not held.is_expired():
+                    continue
                 # ``live`` is the key-only probe: the entry's original can be
                 # megabytes, and only its presence and TTL matter here. The
                 # probe answers ``None`` when it could not run, which is
@@ -869,8 +921,9 @@ class CompressionStore:
     ) -> dict[str, Any]:
         """Return availability and TTL metadata for a stored entry."""
         now = time.time()
+        self._retry_deferred()
         with self._lock:
-            entry = self._backend.get(hash_key)
+            entry = self._lookup(hash_key)
             if entry is None:
                 return {
                     "hash": hash_key,
@@ -892,7 +945,7 @@ class CompressionStore:
             }
 
             if expired and clean_expired:
-                self._backend.delete(hash_key)
+                self._delete_expired(hash_key)
                 self._mark_heap_entries_stale()
 
             return status
@@ -1006,51 +1059,114 @@ class CompressionStore:
 
         return list(reversed(events_copy[-limit:]))
 
+    def _lookup(self, hash_key: str) -> CompressionEntry | None:
+        """The backend's entry, else one :meth:`import_entries` is holding back."""
+        entry = self._backend.get(hash_key)
+        return entry if entry is not None else self._deferred.get(hash_key)
+
+    def _retry_deferred(self) -> None:
+        """Offer the held-back entries to the backend again, on a schedule.
+
+        An entry stays readable until the backend has taken it. The first
+        refusal ends the pass: the backend is still down and every further
+        attempt would serialize a whole original for nothing.
+        """
+        if (
+            not self._deferred
+            or time.monotonic() < self._deferred_next_try
+            or not self._deferred_retry.acquire(blocking=False)
+        ):
+            return  # nothing held, too soon, or another thread is already replaying
+        try:
+            now = time.time()
+            # The request that found the replay due is not its owner: its pass
+            # must not pin what is restored, nor count a refusal for it.
+            with without_pins():
+                for hash_key, entry in list(self._deferred.items()):
+                    try:
+                        self._import_one(entry, now, replay=True)
+                    except StorageError:
+                        self._deferred_next_try = time.monotonic() + DEFERRED_RETRY_SECONDS
+                        break
+                    self._deferred.pop(hash_key, None)
+        except Exception:  # a replay must never break the read or write that triggered it
+            logger.debug("CCR deferred entries retry failed", exc_info=True)
+            self._deferred_next_try = time.monotonic() + DEFERRED_RETRY_SECONDS
+        finally:
+            self._deferred_retry.release()
+
     def export_entries(self, hashes: list[str]) -> list[dict[str, Any]]:
         """The live entries for ``hashes`` as JSON-safe dicts, without counting
         a retrieval. ``SessionTrackerStore.save_state`` carries them across a
         restart so the markers it replays still resolve (:meth:`import_entries`)."""
         with self._lock:
-            found = [self._backend.get(hash_key) for hash_key in hashes]
+            found = [self._lookup(hash_key) for hash_key in hashes]
         return [asdict(e) for e in found if e is not None and not e.is_expired()]
 
     def import_entries(self, entries: list[CompressionEntry]) -> int:
         """Re-store :meth:`export_entries` output, each with its original expiry.
 
         An entry the backend still holds (a persistent backend kept it) is left
-        as it is. Raises on a malformed entry. Returns the entries stored.
+        as it is. One a local backend refuses (:class:`StorageError`, a store
+        that is down) is held in memory, served and exported from there, and
+        written once the backend accepts writes again; it is not counted as
+        stored. A shared backend's refusal raises, as does a malformed entry.
+        Returns the entries stored.
         """
         now = time.time()
         stored = 0
-        for e in entries:
-            if not all(
-                isinstance(v, str) for v in (e.hash, e.original_content, e.compressed_content)
-            ):
-                raise ValueError(f"malformed CCR entry {e.hash!r}")
-            ttl = int(e.created_at + e.ttl - now)
-            if ttl <= 0 or self.exists(e.hash):
-                continue
-            self.store(
-                e.original_content,
-                e.compressed_content,
-                original_tokens=e.original_tokens,
-                compressed_tokens=e.compressed_tokens,
-                original_item_count=e.original_item_count,
-                compressed_item_count=e.compressed_item_count,
-                tool_name=e.tool_name,
-                tool_call_id=e.tool_call_id,
-                query_context=e.query_context,
-                tool_signature_hash=e.tool_signature_hash,
-                compression_strategy=e.compression_strategy,
-                ttl=ttl,
-                explicit_hash=e.hash,
-            )
-            stored += 1
+        with self._deferred_retry:
+            for e in entries:
+                try:
+                    stored += self._import_one(e, now)
+                except StorageError:
+                    if self._backend_expires_entries:
+                        raise
+                    self._deferred[e.hash] = e
+                    self._deferred_next_try = time.monotonic() + DEFERRED_RETRY_SECONDS
         return stored
 
+    def _import_one(self, e: CompressionEntry, now: float, *, replay: bool = False) -> int:
+        """Store one imported entry: 1 if written, 0 if expired or already held.
+
+        A replay writes the held entry as it is, with its own creation time and
+        expiry: it is not new, so it gets neither the session TTL floor nor the
+        room a new entry may take from live ones.
+        """
+        if not all(isinstance(v, str) for v in (e.hash, e.original_content, e.compressed_content)):
+            raise ValueError(f"malformed CCR entry {e.hash!r}")
+        ttl = int(e.created_at + e.ttl - now)
+        held = self._backend.get(e.hash)
+        if ttl <= 0 or (held is not None and not held.is_expired()):
+            return 0
+        if replay:
+            self._admit(e, evict_live=False)
+            return 1
+        self.store(
+            e.original_content,
+            e.compressed_content,
+            original_tokens=e.original_tokens,
+            compressed_tokens=e.compressed_tokens,
+            original_item_count=e.original_item_count,
+            compressed_item_count=e.compressed_item_count,
+            tool_name=e.tool_name,
+            tool_call_id=e.tool_call_id,
+            query_context=e.query_context,
+            tool_signature_hash=e.tool_signature_hash,
+            compression_strategy=e.compression_strategy,
+            ttl=ttl,
+            explicit_hash=e.hash,
+        )
+        return 1
+
     def clear(self) -> None:
-        """Clear all entries. Mainly for testing."""
-        with self._lock:
+        """Clear all entries. Mainly for testing.
+
+        Held-back imports are dropped too, and the clear waits for any import
+        or replay in flight, so none of them writes an original back afterwards.
+        """
+        with self._deferred_retry, self._lock:
+            self._deferred.clear()
             self._backend.clear()
             self._retrieval_events.clear()
             self._pending_feedback_events.clear()
@@ -1124,7 +1240,9 @@ class CompressionStore:
             return False  # no byte budget, or an oversized entry (admitted on its own)
         return sum(entry_bytes(entry) for entry in live) + size > self._max_bytes
 
-    def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> bool:
+    def _evict_if_needed(
+        self, incoming_bytes: int = 0, replacing: str | None = None, evict_live: bool = True
+    ) -> bool:
         """Evict expired, then oversized, then oldest live entries until there is room.
 
         ``replacing`` is a key being re-stored larger: while it is live it
@@ -1174,24 +1292,35 @@ class CompressionStore:
                 entry = self._backend.get(hash_key)
                 if entry is None and self._backend.exists(hash_key):
                     return False
-            heapq.heappop(self._expiration_heap)
             if (
                 entry is not None
                 and entry.created_at == created_at
                 and self._expiration_time(entry) == expires_at
             ):
-                self._backend.delete(hash_key)
+                self._delete_expired(hash_key)
+                if at_capacity and self._expired_row_left(hash_key):
+                    # The file did not take the delete, so the row still holds its
+                    # slot. Keep it queued for the next sweep. Evicting a live entry
+                    # for room the expired row will free later would lose an
+                    # original for nothing, so a full store refuses the new one.
+                    raise StorageError(
+                        f"CCR store could not remove an expired entry; not storing "
+                        f"over capacity, keep the original content (hash={hash_key})"
+                    )
+                heapq.heappop(self._expiration_heap)
                 self._stale_heap_entries += 1
-            elif self._stale_expiration_heap_entries > 0:
-                self._stale_expiration_heap_entries -= 1
             else:
-                # Backend-side TTL purges leave the matching eviction tuple stale.
-                self._stale_heap_entries += 1
+                heapq.heappop(self._expiration_heap)
+                if self._stale_expiration_heap_entries > 0:
+                    self._stale_expiration_heap_entries -= 1
+                else:
+                    # Backend-side TTL purges leave the matching eviction tuple stale.
+                    self._stale_heap_entries += 1
 
             if not at_capacity or not self._over_capacity(incoming_bytes, replacing):
                 return False
 
-        if not at_capacity:
+        if not at_capacity or not evict_live:
             return False
 
         evicted = 0
@@ -1288,6 +1417,22 @@ class CompressionStore:
             or stale_expiration_ratio >= self._heap_rebuild_threshold
         ):
             self._rebuild_heap()
+
+    def _delete_expired(self, hash_key: str) -> None:
+        """Delete an entry the caller saw expired. A backend that can (SQLite)
+        deletes only if the row is still expired when the delete runs: another
+        worker may have stored the same original, with the same hash, since."""
+        delete_expired = getattr(self._backend, "delete_expired", None)
+        if callable(delete_expired):
+            delete_expired(hash_key)
+        else:
+            self._backend.delete(hash_key)
+
+    def _expired_row_left(self, hash_key: str) -> bool:
+        """The row is still there and expired: the backend did not take the delete
+        (a write lock on a file that reads fine)."""
+        left = self._backend.get(hash_key)
+        return left is not None and left.is_expired()
 
     def _clean_expired(self) -> None:
         """Remove expired entries. Must be called with lock held.
