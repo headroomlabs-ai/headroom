@@ -522,7 +522,7 @@ class TestMultiWorkerSafety:
         clock = [1000.0]
         monkeypatch.setattr(sqlite_mod.time, "monotonic", lambda: clock[0])
 
-        def broken_open():
+        def broken_open(*_args):
             raise sqlite3.OperationalError("unable to open database file")
 
         monkeypatch.setattr(b, "_open", broken_open)
@@ -555,7 +555,7 @@ class TestMultiWorkerSafety:
         monkeypatch.setattr(sqlite_mod.time, "monotonic", lambda: clock[0])
         attempts = []
 
-        def broken_open():
+        def broken_open(*_args):
             attempts.append(clock[0])
             raise sqlite3.OperationalError("unable to open database file")
 
@@ -588,7 +588,7 @@ class TestMultiWorkerSafety:
         clock = [1000.0]
         monkeypatch.setattr(sqlite_mod.time, "monotonic", lambda: clock[0])
 
-        def broken_open():
+        def broken_open(*_args):
             raise sqlite3.OperationalError("unable to open database file")
 
         monkeypatch.setattr(b, "_open", broken_open)
@@ -789,7 +789,7 @@ class TestProducerDuringOutage:
         clock = [1000.0]
         monkeypatch.setattr(sqlite_mod.time, "monotonic", lambda: clock[0])
 
-        def broken_open():
+        def broken_open(*_args):
             raise sqlite3.OperationalError("unable to open database file")
 
         monkeypatch.setattr(backend, "_open", broken_open)
@@ -861,3 +861,478 @@ class TestProducerDuringOutage:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestLockedAtStartup:
+    """Another process (the previous revision in a rolling deploy) holds the
+    file when the backend is built: it starts down and retries the open with
+    backoff, instead of the factory falling back to memory for good."""
+
+    @pytest.fixture
+    def locked(self, monkeypatch):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        clock = [1000.0]
+        monkeypatch.setattr(sqlite_mod.time, "monotonic", lambda: clock[0])
+        real_open = SQLiteBackend._open
+        state = {"failures_left": 0, "calls": 0, "open_seconds": 0}
+
+        def flaky_open(self, *args):
+            state["calls"] += 1
+            if state["failures_left"]:
+                state["failures_left"] -= 1
+                clock[0] += state["open_seconds"]  # waited on busy_timeout
+                raise sqlite3.OperationalError("database is locked")
+            return real_open(self, *args)
+
+        monkeypatch.setattr(SQLiteBackend, "_open", flaky_open)
+        return clock, state
+
+    def test_open_succeeds_after_lock_is_released(self, db_path, locked):
+        clock, state = locked
+        state["failures_left"] = 3
+        backend = SQLiteBackend(db_path)
+        # Down: writes refused (the producer keeps the original), reads miss.
+        assert backend.set("h1", make_entry()) is False
+        assert backend.get("h1") is None
+        # Retries happen only when due (1s, 2s, ...): no busy loop.
+        calls = state["calls"]
+        for _ in range(50):
+            backend.get("h1")
+        assert state["calls"] == calls
+        for _ in range(3):
+            clock[0] += 60
+            backend.get("h1")
+        assert backend.set("h1", make_entry()) is True
+        assert backend.get("h1") is not None
+        assert state["calls"] == 4
+
+    def test_backoff_is_bounded_while_lock_is_held(self, db_path, locked):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        clock, state = locked
+        state["failures_left"] = 10**6
+        backend = SQLiteBackend(db_path)
+        start = state["calls"]
+        # Ten minutes of traffic, one op per second: attempts follow the
+        # doubling backoff capped at _REOPEN_BACKOFF_MAX, not one per op.
+        for _ in range(600):
+            clock[0] += 1
+            assert backend.set("h1", make_entry()) is False
+        attempts = state["calls"] - start
+        assert 600 / sqlite_mod._REOPEN_BACKOFF_MAX <= attempts <= 20
+
+    def test_backoff_runs_from_the_end_of_a_slow_open(self, db_path, locked):
+        clock, state = locked
+        state["failures_left"] = 10**6
+        backend = SQLiteBackend(db_path)  # first retry due in 1s
+        state["open_seconds"] = 5  # each retry waits out busy_timeout
+        clock[0] += 1
+        backend.get("h1")  # fails 5s later; the next one is due 2s after that
+        calls = state["calls"]
+        clock[0] += 1
+        backend.get("h1")
+        assert state["calls"] == calls
+        clock[0] += 1
+        backend.get("h1")
+        assert state["calls"] == calls + 1
+
+    def test_retry_gives_up_fast_on_a_held_write_lock(self, db_path):
+        # A real lock: the retry runs inline in a read or write, so it must not
+        # wait out the full busy_timeout (5s) the way ordinary operations do.
+        backend = SQLiteBackend(db_path)
+        backend._conn.close()
+        backend._conn = None  # down, with a retry due now
+        holder = sqlite3.connect(db_path, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            start = time.monotonic()
+            assert backend.get("h1") is None
+            assert backend.set("h1", make_entry()) is False
+            assert time.monotonic() - start < 2
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        backend._next_reopen_at = 0.0
+        assert backend.set("h1", make_entry()) is True
+        # The short wait covers the reopen only; operations wait as before.
+        assert backend._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+    def test_non_lock_error_still_raises(self, db_path, monkeypatch):
+        def broken_open(self):
+            raise sqlite3.OperationalError("unable to open database file")
+
+        monkeypatch.setattr(SQLiteBackend, "_open", broken_open)
+        with pytest.raises(sqlite3.OperationalError):
+            SQLiteBackend(db_path)
+
+    def test_factory_keeps_sqlite_backend_when_locked(self, db_path, locked, monkeypatch):
+        from headroom.cache.compression_store import _create_default_ccr_backend
+
+        _, state = locked
+        state["failures_left"] = 1
+        monkeypatch.delenv("HEADROOM_CCR_BACKEND", raising=False)
+        monkeypatch.delenv("HEADROOM_COMPRESS_SESSION_STORE", raising=False)
+        monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", str(db_path))
+        assert isinstance(_create_default_ccr_backend(), SQLiteBackend)
+
+    def test_failed_open_closes_its_connection(self, db_path, monkeypatch):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        class LockedConnection(sqlite3.Connection):
+            closed = False
+
+            def execute(self, sql, *args):
+                if sql.startswith("PRAGMA journal_mode"):
+                    raise sqlite3.OperationalError("database is locked")
+                return super().execute(sql, *args)
+
+            def close(self):
+                self.closed = True
+                super().close()
+
+        opened = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            conn = real_connect(*args, factory=LockedConnection, **kwargs)
+            opened.append(conn)
+            return conn
+
+        monkeypatch.setattr(sqlite_mod.sqlite3, "connect", connect)
+        SQLiteBackend(db_path)
+        assert len(opened) == 1
+        assert opened[0].closed
+
+
+class TestInvalidationsWhileLocked:
+    """A delete or clear the locked file never saw must still apply when it
+    comes back, so a cleared original is not retrievable again."""
+
+    @pytest.fixture(autouse=True)
+    def fast_lock(self, monkeypatch):
+        monkeypatch.setattr(SQLiteBackend._open, "__defaults__", (20,))
+
+    @staticmethod
+    def _locked(db_path):
+        seed = SQLiteBackend(db_path)
+        for key in ("a", "b", "control"):
+            assert seed.set(key, make_entry(key)) is True
+        seed._conn.close()
+        holder = sqlite3.connect(db_path, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        backend = SQLiteBackend(db_path)
+        assert backend._conn is None
+        return holder, backend
+
+    @staticmethod
+    def _release(holder, backend):
+        holder.execute("ROLLBACK")
+        holder.close()
+        backend._next_reopen_at = 0.0
+
+    def test_delete_during_backoff_applies_after_recovery(self, db_path):
+        holder, backend = self._locked(db_path)
+        try:
+            backend.delete("a")
+        finally:
+            self._release(holder, backend)
+        assert backend.get("a") is None
+        assert backend.get("control") is not None
+
+    def test_clear_during_backoff_applies_after_recovery(self, db_path):
+        holder, backend = self._locked(db_path)
+        try:
+            backend.clear()
+        finally:
+            self._release(holder, backend)
+        assert backend.count() == 0
+        assert backend.get("control") is None
+
+    def test_store_clear_during_backoff_is_not_undone_by_recovery(self, db_path):
+        holder, backend = self._locked(db_path)
+        store = CompressionStore(backend=backend)
+        try:
+            store.clear()
+        finally:
+            self._release(holder, backend)
+        assert store.retrieve("control") is None
+
+    def test_invalidations_are_bounded_and_the_overflow_starts_cold(self, db_path):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        holder, backend = self._locked(db_path)
+        try:
+            for i in range(sqlite_mod.MAX_PENDING_INVALIDATIONS * 3):
+                backend.delete(f"gone-{i}")
+            assert len(backend._pending) <= sqlite_mod.MAX_PENDING_INVALIDATIONS
+        finally:
+            self._release(holder, backend)
+        assert backend.get("control") is None
+
+    def test_a_queued_delete_does_not_remove_a_row_stored_after_it(self, db_path):
+        holder, backend = self._locked(db_path)
+        try:
+            backend.delete("a")
+            backend.clear()
+        finally:
+            self._release(holder, backend)
+        time.sleep(0.02)
+        other = SQLiteBackend(db_path)  # another worker, before backend reopens
+        other.set("a", make_entry("a"))  # replaces the row the delete was asked for
+        other.set("late", make_entry("late"))
+        assert backend.get("a") is not None
+        assert backend.get("late") is not None
+        assert backend.get("control") is None  # what existed for the clear is gone
+        assert backend.get("b") is None
+
+    def test_without_a_lock_nothing_is_queued(self, db_path):
+        backend = SQLiteBackend(db_path)
+        backend.set("a", make_entry("a"))
+        backend.delete("a")
+        backend.clear()
+        assert not backend._pending
+
+
+class TestDeletesThatTimeOutOnAnOpenFile:
+    """Two WAL connections: worker B holds ``BEGIN IMMEDIATE``, so worker A's
+    writes time out after 20 ms while its reads still work."""
+
+    @pytest.fixture(autouse=True)
+    def short_waits(self, monkeypatch):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        monkeypatch.setattr(sqlite_mod, "_REOPEN_BUSY_TIMEOUT_MS", 20)
+
+    @staticmethod
+    def _workers(db_path, *seeded, expired=()):
+        a, b = SQLiteBackend(db_path), SQLiteBackend(db_path)
+        for key in seeded:
+            assert b.set(key, make_entry(key)) is True
+        for key in expired:
+            old = make_entry(key, ttl=1)
+            old.created_at -= 100
+            assert b.set(key, old) is True
+        return a, b
+
+    @staticmethod
+    def _lock(b):
+        b._conn.execute("BEGIN IMMEDIATE")
+
+    @staticmethod
+    def _release(a, b):
+        b._conn.rollback()
+        a._pending._retry_at = 0.0  # the backoff slot has come
+
+    @staticmethod
+    def _busy(backend, ms):
+        backend._conn.execute(f"PRAGMA busy_timeout={ms}")
+
+    def test_an_expiry_cleanup_that_times_out_does_not_remove_a_replacement(self, db_path):
+        a, b = self._workers(db_path, "y", expired=("x",))
+        store_a = CompressionStore(backend=a)
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            assert store_a.get_entry_status("x", clean_expired=True)["status"] == "expired"
+            assert a.live("y") is True  # two probes of an unrelated live entry
+            assert a.live("y") is True
+        finally:
+            self._release(a, b)
+        assert b.set("x", make_entry("x")) is True  # worker B replaces x
+        assert b.live("x") is True
+        assert a.live("y") is True  # worker A reads y: nothing runs that removes x
+        assert a.live("x") is True
+        assert store_a.retrieve("x") is not None
+
+    def test_a_full_store_that_cannot_remove_an_expired_row_refuses_and_keeps_live_originals(
+        self, db_path
+    ):
+        a, b = self._workers(db_path)
+        older = make_entry("old", ttl=1800)
+        older.created_at -= 200  # the oldest row, still live
+        assert b.set("old", older) is True
+        assert b.set("x", _expired_entry("x")) is True  # newer, expired
+        store_a = CompressionStore(backend=a, max_entries=2, enable_feedback=False)
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            with pytest.raises(StorageError):  # the producer keeps the original
+                store_a.store("n" * 600, "c", explicit_hash="ab12")
+            assert len(a._pending) == 0  # no delete of the live row was queued
+        finally:
+            self._release(a, b)
+        assert a.live("old") is True
+        assert store_a.retrieve("old") is not None
+        assert a.exists("ab12") is False  # refused, nothing half-written
+        # The lock is gone: the expired row is removed and the entry admitted.
+        assert store_a.store("n" * 600, "c", explicit_hash="ab12") == "ab12"
+        assert a.live("ab12") is True
+        assert a.live("old") is True
+        assert a.exists("x") is False
+
+    def test_an_expiry_cleanup_deletes_only_a_row_that_is_still_expired(self, db_path):
+        a, b = self._workers(db_path, expired=("x",))
+        b.set("x", make_entry("x"))  # replaced after a saw it expired
+        assert a.delete_expired("x") is False
+        assert a.live("x") is True
+        b.set("old", _expired_entry("old"))
+        assert a.delete_expired("old") is True
+        assert a.exists("old") is False
+
+    def test_reads_do_not_wait_on_the_lock_for_a_pending_delete(self, db_path):
+        a, b = self._workers(db_path, "a", "control")
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            assert a.delete("a") is False  # times out: kept for later
+            assert len(a._pending) == 1
+            self._busy(a, 5000)  # as in production: a read that waited would wait 5 s
+            flushes = []
+            real = a._apply_pending
+            a._apply_pending = lambda conn: (flushes.append(1), real(conn))[1]
+            a._pending._retry_at = 0.0  # its backoff slot has come: one short attempt
+            start = time.monotonic()
+            for _ in range(30):
+                assert a.get("control") is not None
+                assert a.live("control") is True
+                assert a.exists("control") is True
+                assert a.count() == 1
+                assert time.monotonic() - start < 1.5
+            assert len(flushes) == 1  # the attempt waited 20 ms, not the 5 s busy timeout
+            assert a._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        finally:
+            self._release(a, b)
+
+    def test_a_failed_flush_backs_off(self, db_path):
+        a, b = self._workers(db_path, "a", "control")
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            a.delete("a")
+            tries = []
+            real = a._apply_pending
+            a._apply_pending = lambda conn: (tries.append(1), real(conn))[1]
+            a._pending._retry_at = 0.0  # the slot has come
+            for _ in range(5):
+                a.get("control")
+            assert len(tries) == 1
+            assert a._pending._retry_at > time.monotonic()
+            first = a._pending._backoff
+            a._pending._retry_at = 0.0
+            a.get("control")
+            assert a._pending._backoff == min(first * 2, 60.0)
+        finally:
+            self._release(a, b)
+        assert a.get("a") is None and a.count() == 1  # flushed once the lock is gone
+        assert not a._pending
+
+    def test_every_read_path_masks_the_key_and_serves_the_others(self, db_path):
+        a, b = self._workers(db_path, "a", "control")
+        store_a = CompressionStore(backend=a)
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            a.delete("a")
+            assert a.get("a") is None
+            assert a.exists("a") is False
+            assert a.live("a") is False
+            assert a.keys() == ["control"]
+            assert [k for k, _ in a.items()] == ["control"]
+            assert a.count() == 1
+            assert a.get_stats()["entry_count"] == 1
+            assert store_a.export_entries(["a", "control"])[0]["hash"] == "control"
+            assert a.get("control") is not None
+        finally:
+            self._release(a, b)
+
+    def test_a_later_put_of_a_masked_key_is_visible_and_not_removed_by_the_old_delete(
+        self, db_path
+    ):
+        a, b = self._workers(db_path, "a", "control")
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            a.delete("a")
+        finally:
+            self._release(a, b)
+        time.sleep(0.02)
+        b.set("a", make_entry("a", content="new" * 200))  # another process, after the delete
+        assert a.get("a").original_content.startswith("new")  # the mask tells them apart
+        assert a.exists("a") and a.live("a") and "a" in a.keys() and a.count() == 2
+        assert a.get("control") is not None  # this read runs the queued delete
+        assert not a._pending
+        assert a.get("a").original_content.startswith("new")  # and it kept the new row
+        a.set("a", make_entry("a", content="own" * 200))  # a put from this worker too
+        assert a.get("a").original_content.startswith("own")
+
+    def test_a_clear_that_times_out_removes_only_what_existed_when_it_was_asked(self, db_path):
+        a, b = self._workers(db_path, "a", "control")
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            a.clear()
+            assert a.get("control") is None and a.count() == 0
+        finally:
+            self._release(a, b)
+        time.sleep(0.02)
+        b.set("late", make_entry("late"))
+        assert a.get("late") is not None
+        assert a.get("control") is None
+        assert a.count() == 1 and not a._pending
+        assert b.count() == 1
+
+    def test_a_delete_that_fails_on_an_open_file_still_applies_once_the_lock_is_gone(self, db_path):
+        a, b = self._workers(db_path, "a", "control")
+        self._busy(a, 20)
+        self._lock(b)
+        try:
+            a.delete("a")
+        finally:
+            self._release(a, b)
+        assert a.get("a") is None
+        assert a.get("control") is not None
+        assert b.get("a") is None  # gone from the file, not only hidden from a
+
+
+def _expired_entry(key):
+    entry = make_entry(key, ttl=1)
+    entry.created_at -= 100
+    return entry
+
+
+class TestPendingInvalidations:
+    @staticmethod
+    def _pending():
+        from headroom.cache.backends.sqlite import PendingInvalidations
+
+        return PendingInvalidations("t", "k", "stamp")
+
+    def test_a_queued_delete_hides_rows_up_to_its_bound_only(self):
+        p = self._pending()
+        p.add("key", "a", 10.0)
+        p.add("prefix", "ns:", 20.0)
+        assert p.masks("a", 10.0) and not p.masks("a", 10.5)
+        assert p.masks("ns:x", 20.0) and not p.masks("ns:x", 21.0)
+        assert not p.masks("other", 1.0)
+        assert p.covers("a") and p.covers("ns:y") and not p.covers("other")
+
+    def test_a_clear_covers_the_other_deletes_and_the_queue_is_bounded(self):
+        import headroom.cache.backends.sqlite as sqlite_mod
+
+        p = self._pending()
+        p.add("key", "a", 10.0)
+        p.add("all", "", 20.0)
+        assert len(p) == 1 and p.masks("zzz", 20.0) and not p.masks("zzz", 21.0)
+        q = self._pending()
+        for i in range(sqlite_mod.MAX_PENDING_INVALIDATIONS + 5):
+            q.add("key", f"k{i}", float(i))
+        assert len(q) < 10 and q.masks("unrelated", 1.0)  # collapsed to clear-all: cold, safe
+
+    def test_a_repeat_keeps_the_latest_bound_and_the_sql_carries_it(self):
+        p = self._pending()
+        p.add("key", "a", 5.0)
+        p.add("key", "a", 9.0)
+        assert p.statements() == [
+            ("DELETE FROM t WHERE k = ? AND (stamp IS NULL OR stamp <= ?)", ("a", 9.0))
+        ]
