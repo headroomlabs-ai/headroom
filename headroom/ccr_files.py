@@ -93,6 +93,16 @@ def saved_files(proxy: Any) -> FileRetrieval | None:
     return getattr(proxy, "file_retrieval", None) or getattr(proxy, "file_fallback", None)
 
 
+def mcp_retrieval_wanted() -> bool:
+    """True when ``wrap``/``init`` should register the retrieval MCP server.
+
+    Context mode answers from the request and file mode from files.
+    """
+    from headroom.ccr.context_mode import selected
+
+    return not selected() and not file_retrieval_requested()
+
+
 @dataclass(frozen=True)
 class FileRetrieval:
     root: Path

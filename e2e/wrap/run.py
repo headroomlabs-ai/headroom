@@ -598,14 +598,10 @@ def verify_codex_wrap(
         timeout=120,
     )
     config_path = Path(base_env["HOME"]) / ".codex" / "config.toml"
+    durable_config = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     assert_true(
-        config_path.exists(),
-        "Codex wrap should persist its MCP setup in the durable Codex home",
-    )
-    durable_config = config_path.read_text(encoding="utf-8")
-    assert_true(
-        "[mcp_servers.headroom]" in durable_config,
-        "Codex wrap should persist the Headroom MCP server",
+        "[mcp_servers.headroom]" not in durable_config,
+        "Codex wrap should not register the Headroom MCP server in context mode, the default",
     )
     assert_true(
         'model_provider = "headroom"' not in durable_config
@@ -626,11 +622,8 @@ def verify_codex_wrap(
         Path(session_home) == config_path.parent,
         "Codex wrap should point the child at the durable ~/.codex home",
     )
-    config = entries[-1].get("session_config")
-    assert_true(
-        isinstance(config, str) and config,
-        "Codex wrap should capture the durable config during launch",
-    )
+    # Empty when wrap had nothing to write there, as in context mode.
+    config = entries[-1].get("session_config") or ""
     project_prefix = f"/p/{quote(project_dir.name, safe='')}"
     expected_base_url = f"http://127.0.0.1:{port}{project_prefix}/v1"
     argv = entries[-1].get("argv")

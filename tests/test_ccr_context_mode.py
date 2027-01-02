@@ -25,6 +25,7 @@ from headroom.cache.compression_store import (  # noqa: E402
 )
 from headroom.ccr import context_mode  # noqa: E402
 from headroom.ccr.dead_ids import NOTICE, drop_dead_references  # noqa: E402
+from headroom.ccr_files import mcp_retrieval_wanted  # noqa: E402
 from headroom.exceptions import StorageError  # noqa: E402
 from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig  # noqa: E402
 
@@ -273,6 +274,7 @@ def test_a_copy_that_does_not_fit_is_refused_and_required_ones_stay(monkeypatch)
             created_at=time.time(),
         )
 
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
     monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "250")
     saved = context_mode.SavedCopy()
     assert not saved.put("big", entry("b" * 300))
@@ -434,6 +436,66 @@ def test_expired_copies_are_freed_without_being_read(monkeypatch) -> None:
     assert context_mode.SAVED.keys() == []
 
 
+@pytest.mark.parametrize("setting, kept", [("", True), ("context", False)])
+def test_by_default_callers_that_cannot_read_the_request_keep_a_copy(
+    monkeypatch, setting: str, kept: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", setting)
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    for body, path in [
+        (_request(tools=[{"name": "mcp__headroom__headroom_retrieve"}]), "/v1/messages"),
+        (_request(), "/v1/compress"),
+        (_request(tools=[{"name": "headroom_retrieve"}]), "/v1/messages"),  # a plugin's own
+    ]:
+        context_mode.SAVED.clear()
+        token = context_mode._state.set(context_mode.RequestState(path=path))
+        context_mode.note_request(json.dumps(body).encode(), body)
+        try:
+            get_compression_store().store(ORIGINAL, "short")
+        except StorageError:
+            pass
+        context_mode._state.reset(token)
+        assert (context_mode.SAVED.keys() == [KEY]) is kept
+
+
+@pytest.mark.parametrize("tool, cut", [("mcp__headroom__headroom_retrieve", False), ("", True)])
+def test_a_caller_that_needs_a_copy_is_not_cut_when_it_does_not_fit(
+    monkeypatch, tool: str, cut: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", "100")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    seen = _run(_request(tools=[{"name": tool}]))
+    assert ("refused" not in seen) is cut
+
+
+def test_a_batch_is_not_cut_because_its_results_come_in_another_request() -> None:
+    batch = {"requests": [{"custom_id": "a", "params": _request()}]}
+    assert _run(batch) == {"refused": True}
+
+
+def test_by_default_rows_dropped_without_a_request_are_copied(monkeypatch) -> None:
+    """WebSocket traffic has no request state; its copy is all there is."""
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    rows = [f"Record {i}: owner=account-{i}, some unique text" for i in range(200)]
+    config = SmartCrusherConfig(max_items_after_crush=12)
+    result = SmartCrusher(config, with_compaction=False).crush(json.dumps(rows))
+    key = result.compressed.split("<<ccr:")[1][:12]
+    assert json.loads(get_compression_store().retrieve(key).original_content) == rows
+
+
+def test_the_default_applies_to_proxy_processes_only(monkeypatch) -> None:
+    monkeypatch.delenv("HEADROOM_CCR_RETRIEVAL", raising=False)
+    monkeypatch.setattr(context_mode, "_in_proxy", False)
+    assert context_mode.selected() and not context_mode.context_mode()
+    assert not mcp_retrieval_wanted()
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "store")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    assert not context_mode.context_mode() and mcp_retrieval_wanted()
+
+
 @pytest.mark.parametrize("optimize", [True, False])
 def test_v1_compress_replaces_dead_references_unless_told_not_to(optimize: bool) -> None:
     from headroom.proxy.server import ProxyConfig, create_app
@@ -468,3 +530,42 @@ def test_citing_a_saved_copy_again_restarts_its_time(monkeypatch, clock) -> None
     context_mode.save_from_history({"messages": [{"role": "user", "content": "compacted"}]}, {KEY})
     clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS - 1
     assert context_mode.SAVED.get(KEY).original_content == ORIGINAL
+
+
+def test_the_default_copy_drops_finished_turns_but_never_a_running_one(monkeypatch, clock) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    own_tool = {"tools": [{"name": "mcp__headroom__headroom_retrieve"}]}
+    second = "another output\n" * 300
+    later = {"messages": [{"role": "user", "content": second}], **own_tool}
+
+    with _open_request(ORIGINAL, **own_tool) as in_a:
+        in_a(lambda: get_compression_store().store(ORIGINAL, "short"))
+        clock.now += context_mode.DEFAULT_COPY_TTL_SECONDS + 1  # a long reply
+        assert _run(later, store_text=second) == {"refused": True}
+        assert context_mode.SAVED.keys() == [KEY]
+    assert context_mode.SAVED.keys() == [KEY]  # the end of A's turn drops nothing
+
+    assert "refused" not in _run(later, store_text=second)
+    assert context_mode.SAVED.keys() == [hashlib.sha256(second.encode()).hexdigest()[:24]]
+
+
+@pytest.mark.parametrize(
+    "tool, makes_room", [("headroom_retrieve", True), ("mcp__headroom__headroom_retrieve", False)]
+)
+def test_a_late_copy_makes_room_unless_its_request_had_no_other_way(
+    monkeypatch, tool: str, makes_room: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "")
+    monkeypatch.setenv("HEADROOM_CCR_COPY", "late")
+    monkeypatch.setenv("HEADROOM_CCR_COPY_MAX_BYTES", str(len(ORIGINAL) + 10))
+    monkeypatch.setattr(context_mode, "_in_proxy", True)
+    with _open_request(ORIGINAL, tools=[{"name": tool}]) as in_request:
+        in_request(lambda: get_compression_store().store(ORIGINAL, "short"))
+    assert context_mode.SAVED.keys() == [KEY]
+
+    cited = "another output\n" * 300
+    cited_key = hashlib.sha256(cited.encode()).hexdigest()[:24]
+    context_mode.save_from_history({"messages": [{"role": "user", "content": cited}]}, {cited_key})
+    assert context_mode.SAVED.keys() == [cited_key if makes_room else KEY]

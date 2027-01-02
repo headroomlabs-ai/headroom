@@ -1688,6 +1688,10 @@ def _run_init_targets(
 
 def _install_headroom_mcp_for_targets(*, targets: list[str], port: int) -> None:
     """Install the headroom MCP server into each detected target agent."""
+    from headroom.ccr_files import mcp_retrieval_wanted
+
+    if not mcp_retrieval_wanted():
+        return
     from headroom.mcp_registry import format_results, install_everywhere
 
     proxy_url = f"http://127.0.0.1:{port}"

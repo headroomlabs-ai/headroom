@@ -81,6 +81,16 @@ def _fresh_upstream_resolver(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _context_mode_default_stays_in_its_test(monkeypatch):
+    """Starting the proxy makes context mode the default for the whole process."""
+    try:
+        from headroom.ccr import context_mode
+    except ModuleNotFoundError:
+        return  # native-wrapper jobs install only pytest
+    monkeypatch.setattr(context_mode, "_in_proxy", context_mode._in_proxy)
+
+
+@pytest.fixture(autouse=True)
 def _undo_process_trust_injection():
     """Undo ``truststore.inject_into_ssl()`` after any test that triggered it.
 

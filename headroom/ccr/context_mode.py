@@ -1,6 +1,8 @@
 """Context mode: the request the client sent is where originals come from.
 
-``HEADROOM_CCR_RETRIEVAL=context`` (opt-in) keeps nothing for retrieval: no
+The default for ``headroom proxy`` and ``headroom wrap``
+(``HEADROOM_CCR_RETRIEVAL=context``; ``=store`` goes back). It keeps nothing for
+retrieval: no
 store entry, file or Redis key outlives a request. An original is cut only when
 this request's own history can give it back byte for byte, and references that
 can no longer be answered are replaced (:mod:`headroom.ccr.dead_ids`).
@@ -9,6 +11,11 @@ can no longer be answered are replaced (:mod:`headroom.ccr.dead_ids`).
 on disk) of an original that is about to be lost: its ID shows up in the
 model's output, or the client relies on server-side history and will not send
 it again.
+
+By default (the variable unset) two callers that cannot read the request keep a
+bounded in-memory copy instead, as before: ``/v1/compress`` and a client running
+its own ``headroom_retrieve`` (the MCP server). Library use outside a proxy is
+unchanged.
 
 An explicit ``HEADROOM_CCR_BACKEND`` or shared session store keeps its meaning
 and wins: context mode then stays off.
@@ -42,13 +49,31 @@ DEFAULT_COPY_TTL_SECONDS = 1800
 _ID = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{24}|[0-9a-f]{12})(?![0-9a-f])")
 
 
-def context_mode() -> bool:
-    if os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower() != "context":
+#: Set by the processes that run the proxy: there, unset means context mode.
+_in_proxy = False
+
+
+def use_proxy_default() -> None:
+    global _in_proxy
+    _in_proxy = True
+
+
+def _mode() -> str:
+    return os.getenv("HEADROOM_CCR_RETRIEVAL", "").strip().lower()
+
+
+def selected() -> bool:
+    """True when this configuration puts a proxy in context mode."""
+    if _mode() not in ("", "context"):
         return False
     return not (
         os.getenv("HEADROOM_CCR_BACKEND", "").strip()
         or os.getenv("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
     )
+
+
+def context_mode() -> bool:
+    return selected() and (_in_proxy or _mode() == "context")
 
 
 def late_copy() -> bool:
@@ -98,8 +123,9 @@ class SavedCopy:
 
     A copy that a cut depends on is *held* by its request: its bytes stay
     reserved and it neither expires nor makes room until :meth:`release`. After
-    that it is *required*: it expires, but still never makes room. Any other
-    copy is optional and may make room for a newer optional one.
+    that, with the late copy, it is *required* if a request that held it can be
+    answered no other way: it expires, but still never makes room. Any other
+    copy is optional and may make room for a newer one.
     """
 
     def __init__(self) -> None:
@@ -132,9 +158,14 @@ class SavedCopy:
             if key in self._held:
                 self._held[key][1].add(owner)
                 return True
-            if self._bytes - self._saved_size(key) + _size(entry) > _limit(key, entry):
+            evicted = self._make_room(key, entry)
+            if evicted is None:
                 return False
-            self._drop(key)
+            required = key in self._required
+            for old in [*evicted, key]:
+                self._drop(old)
+            if required:
+                self._required.add(key)
             self._held[key] = (_original_only(entry), {owner})
             self._bytes += _size(entry)
             return True
@@ -146,26 +177,40 @@ class SavedCopy:
             for key in [k for k, (_, owners) in self._held.items() if owner in owners]:
                 entry, owners = self._held[key]
                 owners.discard(owner)
+                if late_copy() and owner.must_copy:
+                    self._required.add(key)
                 if not owners:
                     del self._held[key]
                     self._entries[key] = _restarted(entry)
-                    self._required.add(key)
+
+    def _make_room(
+        self, key: str, entry: CompressionEntry, optional: bool = False
+    ) -> list[str] | None:
+        """Copies to drop, oldest first, so ``entry`` fits; None when it cannot.
+
+        The late copy only drops optional copies, and only for another one. The
+        default copy drops its oldest when full, as the saved store does.
+        """
+        room = _limit(key, entry) - self._bytes + self._saved_size(key) - _size(entry)
+        evicted: list[str] = []
+        for old, saved in self._entries.items():
+            if room >= 0 or (late_copy() and not optional):
+                break
+            if old != key and old not in self._required:
+                evicted.append(old)
+                room += _size(saved)
+        return evicted if room >= 0 else None
 
     def put(self, key: str, entry: CompressionEntry, required: bool = False) -> bool:
         """Save a copy no cut depends on; False when it does not fit."""
-        limit = _limit(key, entry)
         with self._lock:
             self._purge()
             if key in self._held:
+                if required:
+                    self._required.add(key)
                 return True
-            room, evicted = limit - self._bytes + self._saved_size(key) - _size(entry), []
-            for old, saved in self._entries.items():
-                if room >= 0:
-                    break
-                if old != key and old not in self._required:
-                    evicted.append(old)
-                    room += _size(saved)
-            if room < 0:
+            evicted = self._make_room(key, entry, optional=True)
+            if evicted is None:
                 return False
             required = required or key in self._required
             for old in [*evicted, key]:
@@ -239,6 +284,11 @@ class RequestState:
     no_resend: bool = False
     #: The client's own retrieval tool is answered without this request.
     own_tool: bool = False
+    #: The client sent a tool with the proxy's own name. The proxy answers it, but
+    #: a plugin (openclaw, opencode, hermes) may also fetch by ID itself.
+    same_named_tool: bool = False
+    #: A ``/v1/compress`` call: a later retrieval will not see its messages.
+    compression_only: bool = False
     #: Set when the request released its copies; it can hold no more.
     ended: bool = False
     _history: HistoryIndex | None = None
@@ -246,11 +296,19 @@ class RequestState:
     @property
     def must_copy(self) -> bool:
         """True when only a copy can give a cut back once this request ends."""
-        return self.no_resend or self.own_tool
+        return self.no_resend or self.own_tool or self.compression_only
+
+    @property
+    def copy_for_them(self) -> bool:
+        """By default, those who cannot read the request keep today's copy."""
+        wanted = self.own_tool or self.compression_only or self.same_named_tool
+        return wanted and _mode() == "" and state_level() != "none"
 
     @property
     def keep_originals(self) -> bool:
-        return self.must_copy and not late_copy()
+        if late_copy():
+            return False
+        return self.no_resend or (self.must_copy and not self.copy_for_them)
 
     @property
     def history(self) -> HistoryIndex:
@@ -269,18 +327,18 @@ def current() -> RequestState | None:
 
 def note_request(raw: bytes, body: dict[str, Any]) -> None:
     """Record the request being served as the source of its originals."""
+    from .tool_calls import has_ccr_retrieve_tool  # imports this module
+
     state = current()
     if state is None or not isinstance(body, dict):
         return
     if not any(isinstance(body.get(f), list | str) for f in ("messages", "input", "contents")):
         return  # not a model request (for example a gateway's response half)
     state.raw, state._history = raw, None
-    state.no_resend = bool(
-        body.get("previous_response_id")
-        or body.get("conversation")
-        or _compression_only(state.path, body)
-    )
+    state.no_resend = bool(body.get("previous_response_id") or body.get("conversation"))
+    state.compression_only = _compression_only(state.path, body)
     state.own_tool = has_own_retrieval_tool(body)
+    state.same_named_tool = has_ccr_retrieve_tool(body.get("tools"))
 
 
 def _compression_only(path: str, body: dict[str, Any]) -> bool:
@@ -350,7 +408,9 @@ class ContextBackend:
         """False makes the caller keep the original instead of cutting it."""
         state = current()
         if state is None:  # no request to read it back from
-            return False
+            if _mode() or state_level() == "none":
+                return False
+            return SAVED.put(hash_key, entry)
         if state.history.get(hash_key) != entry.original_content:
             return False  # the request cannot give these bytes back
         if state.keep_originals or not self._copied(state, hash_key, entry):
@@ -361,7 +421,9 @@ class ContextBackend:
     @staticmethod
     def _copied(state: RequestState, hash_key: str, entry: CompressionEntry) -> bool:
         """False when a cut that needs a copy cannot have one: it did not fit."""
-        return not state.must_copy or SAVED.hold(hash_key, entry, state)
+        if not (state.copy_for_them or (late_copy() and state.must_copy)):
+            return True
+        return SAVED.hold(hash_key, entry, state) or not state.must_copy
 
     def live(self, hash_key: str) -> bool:
         """Whether an already-compressed text carrying this ID may be reused.

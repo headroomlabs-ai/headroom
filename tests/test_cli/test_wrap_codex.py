@@ -34,6 +34,12 @@ from headroom.cli.main import main
 from headroom.mcp_registry.install import build_headroom_spec
 
 
+@pytest.fixture(autouse=True)
+def _saved_store_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These cover MCP registration, which context mode (the default) skips.
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "store")
+
+
 def _set_test_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     home = str(tmp_path)
     monkeypatch.setenv("HOME", home)

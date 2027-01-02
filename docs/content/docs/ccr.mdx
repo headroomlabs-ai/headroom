@@ -215,15 +215,14 @@ test with the built image. It uses a private bind mount with networking disabled
 HEADROOM_TEST_CCR_IMAGE=headroom-ccr-test uv run pytest -q tests/test_ccr_files.py -k proxy_process
 ```
 
-## Context mode (opt-in): keep nothing for retrieval
+## Context mode (default): keep nothing for retrieval
 
 Clients resend the whole conversation on every turn, so the original behind a
-marker is usually already in the request. With
-`HEADROOM_CCR_RETRIEVAL=context` the proxy answers `headroom_retrieve` from
+marker is usually already in the request. By default the proxy answers `headroom_retrieve` from
 that request and writes no retrieval entry to memory, disk or Redis.
 
 ```bash
-HEADROOM_CCR_RETRIEVAL=context headroom proxy
+HEADROOM_CCR_RETRIEVAL=store headroom proxy   # go back to the saved store
 ```
 
 - An output is shortened only when the request itself can give the original back, byte for byte.
@@ -231,13 +230,16 @@ HEADROOM_CCR_RETRIEVAL=context headroom proxy
 - Requests that rely on server-side history (`previous_response_id`) are not shortened.
 - `HEADROOM_CCR_COPY=late` also keeps a copy in memory of an original that is about to be lost: the model wrote its ID, or the client will not resend it. Capped by `HEADROOM_CCR_COPY_MAX_BYTES` (256 MB) and `HEADROOM_CCR_COPY_TTL_SECONDS` (1800). Never written to disk, and off under `HEADROOM_STATE=none`.
 - Only proxied HTTP requests are shortened this way. WebSocket traffic, and the SDK or MCP server used without the proxy, forward originals.
-- `/v1/compress` calls are not shortened this way, except a gateway turn in `ccr` mode, which holds the request until the response is reported (or the pending turn expires).
+- With `=context` set explicitly, `/v1/compress` calls are not shortened this way, except a gateway turn in `ccr` mode, which holds the request until the response is reported (or the pending turn expires).
 - `HEADROOM_CCR_BACKEND` and `HEADROOM_COMPRESS_SESSION_STORE` win: with either set, context mode stays off.
 
 Limits:
 
 - Once a client compacts, an output that cannot be reproduced by running the tool again is gone, as it is without Headroom. A compaction summary is written from the shortened text unless the model retrieved first.
-- Do not also register the Headroom MCP server (`headroom wrap --no-mcp`): its `headroom_retrieve` reads the store, which context mode leaves empty.
+- `wrap` and `init` no longer register the MCP server. One registered earlier keeps working: for those requests, and for `/v1/compress` calls, the proxy keeps an in-memory copy as before. `headroom mcp uninstall` removes it, along with its `headroom_compress` and `headroom_stats` tools. Set `HEADROOM_CCR_RETRIEVAL=context` to keep no copy at all.
+- What wins: `HEADROOM_CCR_BACKEND` or `HEADROOM_COMPRESS_SESSION_STORE`, then `HEADROOM_CCR_RETRIEVAL` (`store`, `http`, `file`, `context`), then this default. `HEADROOM_STATE=none` never keeps a copy.
+- Embedding the ASGI app with `create_app`, and library use, are unchanged.
+- **Changed:** after a client compacts, the model can no longer fetch an original whose ID it noted. With the saved store it could, for 30 minutes by default.
 - The compression result cache still holds compressed output on disk; set `HEADROOM_COMPRESSION_CACHE_DISK=0` to keep it in memory.
 
 ## Get back only the matching lines (opt-in)

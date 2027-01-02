@@ -73,7 +73,11 @@ from headroom._version import normalize_release_version as _normalize_release_ve
 from headroom.agent_savings import (
     apply_agent_savings_env_defaults,
 )
-from headroom.ccr_files import file_fallback_requested, file_retrieval_requested
+from headroom.ccr_files import (
+    file_fallback_requested,
+    file_retrieval_requested,
+    mcp_retrieval_wanted,
+)
 from headroom.cli.port_discovery import proxy_port_option, warn_codex_provider_port_change
 from headroom.cli.proxy import ensure_proxy_dependencies
 from headroom.copilot_auth import (
@@ -8225,7 +8229,7 @@ def claude(
         port_holder[0] = actual_port
         _push_runtime_env(actual_port, no_proxy)
 
-        if not no_mcp and not file_retrieval_requested():
+        if not no_mcp and mcp_retrieval_wanted():
             from headroom.mcp_registry import ClaudeRegistrar
 
             _setup_headroom_mcp(ClaudeRegistrar(), actual_port, verbose=verbose)
@@ -9301,7 +9305,7 @@ def _prepare_codex_wrap_state(
 
     # Register headroom MCP server in Codex config.toml so Codex can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp and not file_retrieval_requested():
+    if not no_mcp and mcp_retrieval_wanted():
         from headroom.mcp_registry import CodexRegistrar
 
         # Codex starts a long-lived local MCP subprocess from config.toml.
@@ -9871,7 +9875,7 @@ def grok(
         headroom wrap grok --code-memory serena    # Also register the Serena code-memory MCP
         headroom wrap grok --port 9999             # Custom proxy port
     """
-    if not no_mcp and not file_retrieval_requested():
+    if not no_mcp and mcp_retrieval_wanted():
         from headroom.mcp_registry import GrokRegistrar
 
         _setup_headroom_mcp(GrokRegistrar(), port, verbose=verbose, force=True)
@@ -10803,7 +10807,7 @@ def opencode(
 
     # Register headroom MCP server in OpenCode config so OpenCode can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp and not file_retrieval_requested():
+    if not no_mcp and mcp_retrieval_wanted():
         from headroom.mcp_registry import OpencodeRegistrar
 
         _setup_headroom_mcp(OpencodeRegistrar(), port, verbose=verbose, force=True)
@@ -10887,7 +10891,7 @@ def opencode(
         if actual_port != port:
             _unregister_proxy_client(port)
             _register_proxy_client(actual_port, session_token=_session_token)
-            if not no_mcp and not file_retrieval_requested():
+            if not no_mcp and mcp_retrieval_wanted():
                 from headroom.mcp_registry import OpencodeRegistrar
 
                 _setup_headroom_mcp(OpencodeRegistrar(), actual_port, verbose=verbose, force=True)
@@ -10899,7 +10903,7 @@ def opencode(
             actual_port,
             launch_environ,
             project=_project_name_from_cwd(),
-            include_mcp=not no_mcp and not file_retrieval_requested(),
+            include_mcp=not no_mcp and mcp_retrieval_wanted(),
             extra_models=extra_models,
             session_token=_session_token,
         )
