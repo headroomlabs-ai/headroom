@@ -135,6 +135,9 @@ class ConfigCompressorConfig:
     enable_schema_fold: bool = True
     # Only adopt a result that is strictly smaller than the original.
     min_savings_chars: int = 1
+    # A cut behind a retrieval marker must remove at least this much; lossless
+    # folding has no such floor. The router uses ``MIN_RECOVERABLE_CUT_CHARS``.
+    min_dropped_chars: int = 0
 
 
 @dataclass
@@ -207,7 +210,8 @@ class ConfigCompressor:
             projected = len(displayed) + len(_elision_marker(elided, "0" * _CCR_HASH_LEN))
             if (
                 elided > 0
-                and len(content) - projected >= self.config.min_savings_chars
+                and len(content) - projected
+                >= max(self.config.min_savings_chars, self.config.min_dropped_chars)
                 and (flavor != "yaml" or self._yaml_values_equal(content, displayed))
             ):
                 ccr_hash = self._store_original(content, stripped)
@@ -283,7 +287,9 @@ class ConfigCompressor:
             return None  # can't recover the original → never emit a lossy form
         marker = f"[config folded to schema. Retrieve original: hash={ccr_hash}]"
         folded = result.compressed + "\n" + marker
-        if len(content) - len(folded) < self.config.min_savings_chars:
+        if len(content) - len(folded) < max(
+            self.config.min_savings_chars, self.config.min_dropped_chars
+        ):
             return None
         return folded, ccr_hash
 
