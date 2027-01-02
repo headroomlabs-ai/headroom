@@ -27,7 +27,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 from .models import Recommendation, SessionData, ToolCall
 
@@ -91,6 +93,20 @@ class LoopPattern:
     is_error_loop: bool
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
+    # Names this loop in the digest ("L2"). Set when another loop has the same
+    # signature but reads differently there, so a rule has to say which one it
+    # is about.
+    ref: str = ""
+    # Another loop with the same signature also shows the same kind and input.
+    # The digest has nothing that tells them apart, so no rule can be credited
+    # with one of them.
+    ambiguous: bool = False
+    # What the call is about, such as the whole file path. ``sample_input`` is
+    # cut for the digest, possibly inside the file name a rule gives in full.
+    target: str = ""
+
+    def __post_init__(self) -> None:
+        self.target = self.target or self.sample_input
 
     @property
     def kind(self) -> str:
@@ -176,14 +192,37 @@ def _canonical_signature(tc: ToolCall) -> str:
     return f"{tc.name.lower()}::{raw}"
 
 
-def _group_key(signature: str) -> str:
-    """Fixed-size grouping key for a canonical signature.
+def _group_key(identity: str) -> str:
+    """Fixed-size grouping key for a call identity.
 
-    The signature is lossless, so it can be as large as the tool input itself.
+    The identity is lossless, so it can be as large as the tool input itself.
     Hashing keeps the grouping tables bounded regardless of input size; the
-    digest is never surfaced, only used to bucket identical signatures.
+    digest is never surfaced, only used to bucket identical calls.
     """
-    return hashlib.blake2b(signature.encode("utf-8", "replace"), digest_size=16).hexdigest()
+    return hashlib.blake2b(identity.encode("utf-8", "replace"), digest_size=16).hexdigest()
+
+
+def _changed_file(tc: ToolCall) -> bool:
+    return not tc.is_error and tc.name.lower() in ("edit", "write")
+
+
+def _call_identity(tc: ToolCall, signature: str) -> str:
+    """What a call must share with another one to count as its repetition.
+
+    That is the signature, except for a successful Edit or Write. Those changed
+    the file, so ten different edits of one file are ten pieces of work and the
+    rest of the input has to match too. Failed ones group by file alone: an
+    agent that cannot match ``old_string`` usually tries a different one each
+    time. The signature itself stays the file, which is what a recommendation
+    about the loop names.
+    """
+    if not _changed_file(tc):
+        return signature
+    try:
+        rest = json.dumps(tc.input_data, sort_keys=True, default=repr, ensure_ascii=False)
+    except TypeError:  # unorderable keys, see _identity_input
+        rest = str(tc.input_data)
+    return f"{signature}::{rest}"
 
 
 def _fuzzy_signature(signature: str) -> str:
@@ -230,7 +269,7 @@ def detect_loops(
 ) -> list[LoopPattern]:
     """Detect repeated tool-call patterns across sessions.
 
-    Calls are grouped by canonical signature *within each session* (a loop is
+    Calls are grouped by :func:`_call_identity` *within each session* (a loop is
     a within-conversation phenomenon; the same command in two unrelated
     sessions is not a loop). Groups meeting ``min_occurrences`` become
     ``LoopPattern`` results, sorted by measured wasted tokens descending.
@@ -263,7 +302,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(sig)
+            key = _group_key(_call_identity(tc, sig))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by
@@ -300,11 +339,39 @@ def detect_loops(
                 is_error_loop=is_error_loop,
                 wasted_tokens=wasted,
                 msg_indices=sorted(c.msg_index for c in calls),
+                target=calls[0].input_summary,
             )
         )
 
     loops.sort(key=lambda lp: lp.wasted_tokens, reverse=True)
+    # The signature is lowercased and cut, so targets the digest shows in full
+    # can share one. What it shows decides whether they can be told apart.
+    by_signature = Counter(lp.signature for lp in loops)
+    shown = [(lp.signature, lp.kind, lp.sample_input) for lp in loops]
+    by_display = Counter(shown)
+    for number, (lp, display) in enumerate(zip(loops, shown, strict=True), start=1):
+        if by_display[display] > 1:
+            lp.ambiguous = True
+        elif by_signature[lp.signature] > 1:
+            lp.ref = f"L{number}"
     return loops
+
+
+def _digest_entry(lp: LoopPattern) -> str:
+    ref = f"loop_ref {lp.ref}, " if lp.ref else ""
+    return (
+        f'- [{ref}{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
+        f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
+        f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
+    )
+
+
+def creditable_loops(loops: list[LoopPattern], digest: str) -> list[LoopPattern]:
+    """Leave out loops whose reference the digest had no room to show.
+
+    The model cannot have meant one of those, so their reference is not valid.
+    """
+    return [lp for lp in loops if not lp.ref or _digest_entry(lp) in digest]
 
 
 def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = None) -> str:
@@ -326,18 +393,16 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
             "expensive kind of waste, since cost scales with repetition. A rule "
             "that prevents a loop is worth far more than one that prevents a "
             "one-off error. Emit a guardrail for EACH loop below and set its "
-            "estimated_tokens_saved to at least the measured wasted tokens shown."
+            "estimated_tokens_saved to at least the measured wasted tokens shown. "
+            "Exception: loops that show the same kind, tool and input share one "
+            "guardrail, and the rules say which of their figures it may claim."
         ),
         "",
     ]
     used = sum(len(ln) + 1 for ln in header)  # each line plus its newline
     entries: list[str] = []
     for lp in loops:
-        entry = (
-            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
-            f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
-            f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
-        )
+        entry = _digest_entry(lp)
         used += len(entry) + 1
         if max_chars is not None and used > max_chars:
             break
@@ -353,6 +418,111 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+def _overlaps(haystack: str, lp: LoopPattern) -> bool:
+    """Whether a majority of the signature's salient tokens appear in *haystack*.
+
+    Anything less would over-credit a generic rule.
+    """
+    tokens = _signature_tokens(lp.signature)
+    found = sum(1 for t in tokens if t in haystack)
+    return bool(tokens) and found >= max(1, (len(tokens) + 1) // 2)
+
+
+def _is_about_a_file(lp: LoopPattern) -> bool:
+    return _IDENTITY_FIELDS.get(lp.tool.lower()) == ("file_path",)
+
+
+_LINK = re.compile(
+    r"\[[^\[\]\n]*\]\(\s*(<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))*)"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\)))?"
+)
+_OPEN_QUOTE = re.compile(r"(?:^|[\s(\[{=:,*_|>~])(?:`([^`\n]*)|\"([^\"\n]*)|'([^'\n]*))\Z")
+# What ends a path. In quotes, punctuation and words like "and" can be part of it.
+_PATH_END_IN_QUOTES = re.compile(r"&&|[|;]|\.\w+\s")
+_PATH_END = re.compile(
+    r"[`\"\n,;()&|]|[.:!?]\s|\.\w+\s"
+    r"|\s(?:and|or|then|not|to|for|from|with|use|run|read|open|view|edit|check|cat|grep|head|tail|sed)\b"
+)
+
+
+def _in_another_path(before: str, path: str) -> bool:
+    """Whether the name after *before* ends a path with spaces that is not *path*.
+
+    In ``/other/my old app.py`` the name is not ``app.py``. In ``In /repo read
+    app.py`` it is, as ``/repo`` is a folder of *path*.
+    """
+    if not before.endswith(" "):
+        return False
+    quote = _OPEN_QUOTE.search(before)
+    if quote:
+        before = quote[quote.lastindex or 0]
+    ends = (_PATH_END_IN_QUOTES if quote else _PATH_END).finditer(before)
+    start = max((m.end() for m in ends), default=0)
+    folder = next((word.rstrip("/") + "/" for word in before[start:].split() if "/" in word), "")
+    if re.match(r"(?:[~.]*|[A-Za-z]:|file:/*)/", folder):
+        return not path.startswith(folder)
+    return f"/{folder}" not in f"/{path}"
+
+
+def _mention(text: str, end: int, path: str) -> tuple[int, bool]:
+    """How much of *path* the mention ending at *end* gives, and if that is all.
+
+    A file name or a longer end of the path counts, but not as part of another
+    path: ``/other/app.py`` does not mention ``/repo/app.py``.
+    """
+    parts = path.split("/")
+    for first in range(len(parts)):
+        tail = "/".join(parts[first:])
+        before = text[: end - len(tail)]
+        if not text.endswith(tail, 0, end) or re.search(r"(?:[\w.~-]|\b[A-Za-z]:)\Z", before):
+            continue
+        if first == 0 and re.search(r"\bfile://?/?\Z", before):
+            return len(tail), True
+        here = re.search(r"(?<!\b[A-Za-z]:)(?:^|(?<=[^\w./~-]))(?:\.|\.\.\.|…)/\Z", before)
+        if before.endswith("/") and not here:
+            return 0, False
+        if first and _in_another_path(before, path):
+            return 0, False
+        return len(tail), first == 0
+    return 0, False
+
+
+def _names_file(text: str, lp: LoopPattern, others: list[LoopPattern]) -> bool:
+    """Whether *text* mentions the file of *lp* and gives more of it than of any other."""
+    # A Markdown link names its destination, not what its label or title says.
+    text = _LINK.sub(lambda link: f"(`{unquote(link[1].strip('<>'))}`", text.replace("\\", "/"))
+    path, *theirs = (one.target.replace("\\", "/") for one in (lp, *others))
+    name = path.rsplit("/", 1)[-1]
+    return any(
+        _mention(text, found.end(), path)
+        > max((_mention(text, found.end(), other) for other in theirs), default=(0, False))
+        for found in re.finditer(re.escape(name) + r"(?![\w/-]|\.\w)", text)
+    )
+
+
+def _names_target(text: str, lp: LoopPattern, loops: list[LoopPattern]) -> bool:
+    """Whether *text* tells *lp*'s target from that of a loop sharing its signature.
+
+    Case counts, so ``config.py`` does not name ``Config.py``. A file needs its
+    name in one piece; other inputs, such as commands, a word only they have.
+    """
+    others = [o for o in loops if o.signature == lp.signature and o.target != lp.target]
+    if _is_about_a_file(lp):
+        return _names_file(text, lp, others)
+
+    def words(value: str) -> set[str]:
+        return {w.strip(".,;!?()[]*") for w in re.split(r"[\s/\\\"'`:#]+", value)} - {""}
+
+    named, own = words(text), words(lp.target)
+    for other in others:
+        theirs = words(other.target)
+        only_own, only_theirs = own - theirs, theirs - own
+        told_apart = named & only_own if only_own else not named & only_theirs
+        if not told_apart:
+            return False
+    return True
+
+
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
     """Boost recommendations that address a detected loop, in place.
 
@@ -362,22 +532,30 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     tokens and tag it as loop-derived. Because measured loop waste aggregates
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
+
+    Loops that share a signature need more than wording. One the digest shows
+    differently carries a ``ref`` and counts only for a recommendation that gave
+    it back and names its target, with the same case. Those that look alike
+    there are ``ambiguous``, so a rule about them keeps the model's own estimate.
     """
     if not loops:
         return
     for rec in recommendations:
-        haystack = f"{rec.section} {rec.content}".lower()
+        # On its own line, so a heading like "Read/Write Rules" is not read as a path.
+        text = f"{rec.section}\n{rec.content}"
+        haystack = text.lower()
         best: LoopPattern | None = None
         for lp in loops:
-            sig_tokens = _signature_tokens(lp.signature)
-            if not sig_tokens:
+            if lp.ambiguous or (lp.ref and lp.ref not in rec.loop_refs):
                 continue
-            overlap = sum(1 for t in sig_tokens if t in haystack)
-            # Require a majority of the signature's salient tokens to appear so
-            # we don't over-credit a generic rule.
-            if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if best is None or lp.wasted_tokens > best.wasted_tokens:
-                    best = lp
+            # A long folder path can fill the signature, so a file loop with a
+            # reference is matched by its path alone.
+            if not (lp.ref and _is_about_a_file(lp)) and not _overlaps(haystack, lp):
+                continue
+            if lp.ref and not _names_target(text, lp, loops):
+                continue
+            if best is None or lp.wasted_tokens > best.wasted_tokens:
+                best = lp
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True

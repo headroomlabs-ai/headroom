@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from headroom.learn.analyzer import SessionAnalyzer, _build_digest
+from headroom.learn.analyzer import SessionAnalyzer, _build_digest, _parse_llm_response
 from headroom.learn.fixtures import (
     error_loop_session,
     one_off_error_session,
@@ -31,7 +31,9 @@ from headroom.learn.loops import (
     _identity_input,
     _signature_tokens,
     apply_loop_weighting,
+    creditable_loops,
     detect_loops,
+    format_loops_for_digest,
 )
 from headroom.learn.models import (
     ProjectInfo,
@@ -758,6 +760,484 @@ class TestIdentityPreservesFieldBoundaries:
         call = _call(name, "c-0", {field: "a b c"}, msg_index=0)
 
         assert _identity_input(call) == "a b c"
+
+
+class TestEditsOfOneFile:
+    """Different edits of one file are progress; the same or a failing one is not."""
+
+    def _edit(self, index: int, old: str, is_error: bool = False) -> ToolCall:
+        return ToolCall(
+            name="Edit",
+            tool_call_id=f"edit-{index}",
+            input_data={"file_path": "/repo/app.py", "old_string": old, "new_string": "x"},
+            output="x" * 400,
+            is_error=is_error,
+            output_bytes=400,
+            msg_index=index,
+        )
+
+    def _loops(self, calls: list[ToolCall]) -> list[LoopPattern]:
+        return detect_loops([SessionData(session_id="edits", tool_calls=calls)])
+
+    def test_distinct_successful_edits_are_not_a_loop(self):
+        assert self._loops([self._edit(i, f"line {i}") for i in range(5)]) == []
+
+    def test_distinct_successful_writes_are_not_a_loop(self):
+        calls = [
+            _call("Write", f"w-{i}", {"file_path": "/repo/a.md", "content": f"v{i}"}, msg_index=i)
+            for i in range(3)
+        ]
+        assert self._loops(calls) == []
+
+    def test_repeating_one_edit_is_still_a_loop(self):
+        loops = self._loops([self._edit(i, "same") for i in range(3)])
+        assert [(lp.count, lp.is_error_loop) for lp in loops] == [(3, False)]
+        assert loops[0].signature == "edit::/repo/app.py"
+
+    def test_failing_edits_of_one_file_are_still_an_error_loop(self):
+        calls = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
+        calls.append(self._edit(3, "found it"))
+        assert [(lp.count, lp.is_error_loop) for lp in self._loops(calls)] == [(3, True)]
+
+    def _credit(
+        self, loops: list[LoopPattern], content: str, *refs: str, section: str = "Repeated writes"
+    ) -> tuple[bool, int, int]:
+        rec = Recommendation(
+            target=RecommendationTarget.CONTEXT_FILE,
+            section=section,
+            content=content,
+            estimated_tokens_saved=0,
+            loop_refs=refs,
+        )
+        apply_loop_weighting([rec], loops)
+        return rec.is_loop_guardrail, rec.loop_occurrences, rec.estimated_tokens_saved
+
+    def _two_payloads(self, first: str = "alpha", second: str = "beta once") -> list[ToolCall]:
+        """Three 400-byte writes of one content, then four 1,200-byte writes of another."""
+
+        def write(index: int, content: str, size: int) -> ToolCall:
+            data = {"file_path": "settings.json", "content": content}
+            call = _call("Write", f"w-{index}", data, msg_index=index)
+            call.output_bytes = size
+            return call
+
+        return [write(i, first, 400) for i in range(3)] + [
+            write(i, second, 1200) for i in range(3, 7)
+        ]
+
+    def _failed_and_repeated(self, path: str = "/repo/app.py") -> list[ToolCall]:
+        """Three failing edits, then one successful edit made five times."""
+        calls = [self._edit(i, f"guess {i}", is_error=True) for i in range(3)]
+        calls += [self._edit(i, "# Read before retrying") for i in range(3, 8)]
+        for call in calls:
+            call.input_data["file_path"] = path
+        return calls
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "Write settings.json once.",
+            "Write alpha to settings.json.",
+            "Set retries to 2 in settings.json once; write settings.json with retries 2.",
+            "Write settings.json only when its content changed.",
+        ],
+    )
+    @pytest.mark.parametrize("refs", [(), ("L1",), ("L2",), ("L1", "L2")])
+    def test_repeated_writes_of_one_file_are_not_credited_singly(
+        self, rule: str, refs: tuple[str, ...]
+    ):
+        loops = self._loops(self._two_payloads())
+        assert [(lp.ambiguous, lp.ref, lp.count, lp.wasted_tokens) for lp in loops] == [
+            (True, "", 4, 900),
+            (True, "", 3, 200),
+        ]
+        assert self._credit(loops, rule, *refs) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    def test_swapped_contents_give_the_same_digest_and_credit(self, ref: str):
+        """The digest cannot show which write is which, so the credit must not depend on it."""
+
+        def learn(first: str, second: str) -> tuple[str, list[tuple[bool, int, int]]]:
+            session = SessionData(session_id="w", tool_calls=self._two_payloads(first, second))
+            digest = _build_digest(_project(), [session])
+            rule = {
+                "section": "Settings",
+                "content": "- Write settings.json with retries 2 once.",
+                "estimated_tokens_saved": 50,
+                "loop_refs": [ref],
+            }
+            recs = _parse_llm_response({"context_file_rules": [rule]})
+            apply_loop_weighting(recs, creditable_loops(detect_loops([session]), digest))
+            return digest, [
+                (r.is_loop_guardrail, r.loop_occurrences, r.estimated_tokens_saved) for r in recs
+            ]
+
+        two, three = '{"retries": 2}', '{"retries": 3}'
+        assert learn(two, three) == learn(three, two)
+        assert learn(two, three)[1] == [(False, 0, 50)]
+
+    def test_failed_and_repeated_edits_of_one_file_are_credited_by_reference(self):
+        loops = self._loops(self._failed_and_repeated())
+        assert [(lp.ref, lp.is_error_loop, lp.wasted_tokens) for lp in loops] == [
+            ("L1", False, 400),
+            ("L2", True, 300),
+        ]
+        rule = "Read /repo/app.py before editing it to avoid failed replacements."
+        assert self._credit(loops, rule, "L1") == (True, 5, 400)
+        assert self._credit(loops, rule, "L2") == (True, 3, 300)
+        assert self._credit(loops, rule, "L1", "L2") == (True, 5, 400)
+        assert self._credit(loops, rule) == (False, 0, 0)
+
+    def _repeat(self, tool: str, field: str, *values: str, **extra: str) -> list[ToolCall]:
+        """Each value used in three calls of 400, 800, ... bytes."""
+        calls = []
+        for number, value in enumerate(values):
+            for index in range(3 * number, 3 * number + 3):
+                call = _call(tool, f"c-{index}", {field: value, **extra}, msg_index=index)
+                call.output_bytes = 400 * (number + 1)
+                calls.append(call)
+        return calls
+
+    _LONG = "/repo/" + "deep/" * 19
+
+    @pytest.mark.parametrize(
+        ("tool", "extra", "first", "second"),
+        [
+            ("Write", {"content": "{}"}, "/repo/Config.py", "/repo/config.py"),
+            ("Read", {}, f"{_LONG}data-a.json", f"{_LONG}data-b.json"),
+        ],
+    )
+    def test_targets_the_digest_shows_apart_are_credited_by_reference(
+        self, tool: str, extra: dict, first: str, second: str
+    ):
+        session = SessionData("s", self._repeat(tool, "file_path", first, second, **extra))
+        loops = detect_loops([session])
+        assert loops[0].signature == loops[1].signature
+        assert [(lp.sample_input, lp.ref, lp.wasted_tokens) for lp in loops] == [
+            (second, "L1", 400),
+            (first, "L2", 200),
+        ]
+        digest = _build_digest(_project(), [session])
+        assert f'[loop_ref L1, refetch-loop] {tool}: "{second}"' in digest
+        assert f'[loop_ref L2, refetch-loop] {tool}: "{first}"' in digest
+        loops = creditable_loops(loops, digest)
+        for target, right, wrong, saved in ((first, "L2", "L1", 200), (second, "L1", "L2", 400)):
+            name = target.rsplit("/", 1)[-1]
+            for rule in (f"Use `{target}` once.", f"Use {target}.", f"In /repo/deep, use {name}."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, right, wrong) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+                assert self._credit(loops, rule) == (False, 0, 0)
+        both = f"Use {first} and {second} once."
+        assert self._credit(loops, both, "L1", "L2") == (True, 3, 400)
+        lines = f"Use {first}:42 once, not {second}."
+        assert self._credit(loops, lines, "L2") == (True, 3, 200)
+        assert self._credit(loops, f"Use {second}.bak once.", "L1", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize("folders", ["deep/" * 19, "".join(f"part{n}/" for n in range(15))])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("shipments.json", "invoices.json"),
+            ("shipment-configuration.json", "inventory-configuration.json"),
+            ("old invoices.json", "new invoices.json"),
+        ],
+    )
+    def test_a_file_name_is_enough_under_a_long_folder_path(
+        self, folders: str, first: str, second: str
+    ):
+        """Neither the capped signature nor the cut preview has to hold the file name."""
+        paths = [f"/repo/{folders}{name}" for name in (first, second)]
+        session = SessionData("s", self._repeat("Read", "file_path", *paths))
+        loops = detect_loops([session])
+        assert loops[0].signature == loops[1].signature
+        loops = creditable_loops(loops, _build_digest(_project(), [session]))
+        assert [(lp.ref, lp.wasted_tokens) for lp in loops] == [("L1", 400), ("L2", 200)]
+        for path, right, wrong, saved in ((paths[0], "L2", "L1", 200), (paths[1], "L1", "L2", 400)):
+            name = path.rsplit("/", 1)[-1]
+            for rule in (f"Read {name} once.", f"Read `{path}` once."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, right, wrong) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+                assert self._credit(loops, rule) == (False, 0, 0)
+            assert self._credit(loops, f"Read {name}.bak once.", right) == (False, 0, 0)
+            assert self._credit(loops, "Read each file once.", right) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    def test_a_file_name_cut_by_the_digest_names_no_file(self, ref: str):
+        names = ("shipment-configuration.json", "inventory-configuration.json")
+        paths = [f"{self._LONG}{name}" for name in names]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        shown = loops[1].sample_input
+        assert shown.endswith("/shipment-configurat")
+        assert self._credit(loops, f"Read {shown} once.", ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("ref", ["L1", "L2"])
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "In /repo/deep, read old receipts.json once.",
+            "Read old receipts.json once; archive invoices.json.",
+        ],
+    )
+    def test_parts_of_a_file_name_do_not_name_it(self, rule: str, ref: str):
+        paths = [f"{self._LONG}{name} invoices.json" for name in ("old", "new")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("folders", ["/repo/" + "deep/" * 19, "a/" * 50])
+    def test_equal_loops_are_credited_by_file_name(self, folders: str):
+        calls = self._repeat("Read", "file_path", f"{folders}b.json", f"{folders}c.json")
+        for call in calls:
+            call.output_bytes = 400
+        loops = self._loops(calls)
+        assert [(lp.ref, lp.wasted_tokens) for lp in loops] == [("L1", 200), ("L2", 200)]
+        assert self._credit(loops, "Read c.json once.", "L2") == (True, 3, 200)
+        assert self._credit(loops, "Read c.json once.", "L1") == (False, 0, 0)
+
+    @pytest.mark.parametrize("root", ["", "/repo/"])
+    @pytest.mark.parametrize("name", ["shipments.json", "old shipments.json"])
+    def test_whole_paths_are_told_apart_when_one_ends_another(self, root: str, name: str):
+        short, long = (f"{root}{'deep/' * count}{name}" for count in (20, 21))
+        loops = self._loops(self._repeat("Read", "file_path", short, long))
+        assert [(lp.ref, lp.target) for lp in loops] == [("L1", long), ("L2", short)]
+        for path, right, wrong, saved in ((short, "L2", "L1", 200), (long, "L1", "L2", 400)):
+            for rule in (f"Read {path} once.", f"Read `{path}` once."):
+                assert self._credit(loops, rule, right) == (True, 3, saved)
+                assert self._credit(loops, rule, wrong) == (False, 0, 0)
+        assert self._credit(loops, f"Read {name} once.", "L1", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize("name", ["invoices.json", "old invoices.json"])
+    @pytest.mark.parametrize("folder", ["/elsewhere/", "elsewhere/", "../", "/repo/deep/other/"])
+    def test_the_same_file_name_on_another_path_is_not_credited(self, folder: str, name: str):
+        paths = [f"{self._LONG}{one}" for one in (name, "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        for rule in (f"Read {folder}{name} once.", f"Read `{folder}{name}` once."):
+            assert self._credit(loops, rule, "L1", "L2") == (False, 0, 0)
+        # Another mention in the same rule still counts.
+        rule = f"Read {name} once, not {folder}{name}."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+        assert self._credit(loops, f"Read deep/{name} or ./{name}.", "L2") == (True, 3, 200)
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "Read old invoices.json once.",
+            "Read `old invoices.json` once.",
+            f"Read {_LONG}old invoices.json once.",
+            f"Read `{_LONG}old invoices.json` once.",
+        ],
+    )
+    def test_a_file_name_inside_a_longer_one_is_not_credited(self, rule: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        assert self._credit(loops, rule, "L1") == (True, 3, 400)
+
+    @pytest.mark.parametrize("quote", ["", "`"])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/elsewhere/old invoices.json",
+            "/elsewhere/my old invoices.json",
+            "/some folder/old invoices.json",
+            "/repo/some folder/old invoices.json",
+            "C:/some folder/old invoices.json",
+            f"D:{_LONG}invoices.json",
+            "some folder/old invoices.json",
+            "src/my old invoices.json",
+            "src\\my old invoices.json",
+        ],
+    )
+    def test_another_absolute_or_spaced_path_is_not_credited(self, path: str, quote: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {quote}{path}{quote} once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "start", ["--input ", "--input=", "path:", "(", "[", "**", "| ", "|", "[invoices.json]("]
+    )
+    def test_a_relative_file_name_is_credited_after(self, start: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Pass {start}./invoices.json once.", "L2") == (True, 3, 200)
+        rule = f"Pass {start}../other/invoices.json once."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "mention",
+        [
+            "[invoices.json](/elsewhere/invoices.json)",
+            "[invoices.json](/elsewhere/shipments.json)",
+            '[file](./shipments.json "invoices.json")',
+            "[file](./shipments.json 'see invoices.json')",
+            "[file](./shipments.json (see invoices.json))",
+            "[file](./old%20invoices.json)",
+            "[file](/elsewhere/receipts%20and%20invoices.json)",
+            "[file](<./old invoices.json>)",
+            "D:./invoices.json",
+            "`D:./invoices.json`",
+            "**`/elsewhere/receipts and invoices.json`**",
+            "__`/elsewhere/receipts and invoices.json`__",
+            "|`/elsewhere/receipts and invoices.json`|",
+            '**"/elsewhere/receipts and invoices.json"**',
+        ],
+    )
+    def test_markdown_around_another_path_is_not_credited(self, mention: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {mention} once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "[the list](./old%20invoices.json)",
+            "[the list](<./old invoices.json>)",
+            '[the list](old%20invoices.json "the list")',
+        ],
+    )
+    def test_a_link_to_a_file_name_with_a_space_is_credited(self, link: str):
+        paths = [f"{self._LONG}{name}" for name in ("old invoices.json", "invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, f"Read {link} once.", "L2") == (True, 3, 200)
+
+    def test_a_link_to_a_folder_with_brackets_is_credited(self):
+        names = ("archive(v2)/invoices.json", "archive(v2)/old invoices.json")
+        loops = self._loops(self._repeat("Read", "file_path", *(self._LONG + n for n in names)))
+        rule = "Read [the list](./archive(v2)/invoices.json) once."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+
+    def test_a_heading_with_a_slash_is_not_part_of_the_path(self):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "old invoices.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        for rule in ("Read invoices.json once.", "invoices.json needs one read."):
+            credit = self._credit(loops, rule, "L2", section="Read/Write Rules")
+            assert credit == (True, 3, 200)
+
+    @pytest.mark.parametrize("quote", ["`", '"', "'"])
+    @pytest.mark.parametrize("name", ["receipts and ", "receipts & ", "receipts, ", "my old "])
+    def test_a_quoted_path_keeps_its_whole_name(self, quote: str, name: str):
+        paths = [f"{self._LONG}{one}" for one in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        rule = f"Don't read {quote}/elsewhere/{name}invoices.json{quote} again."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        rule = f"Use path={quote}/elsewhere/{name}invoices.json{quote} once."
+        assert self._credit(loops, rule, "L2") == (False, 0, 0)
+        rule = f"Read {quote}/elsewhere/receipts{quote} and {quote}invoices.json{quote} once."
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "In `/repo/deep/`, run `cat invoices.json` once.",
+            "In /repo/deep read invoices.json once.",
+            "In /tmp run cat invoices.json once.",
+            "Run `cd /repo/deep && cat invoices.json` once.",
+            "Run `python scripts/show.py invoices.json` once.",
+            "Skip /elsewhere/other.json and read invoices.json once.",
+            f"Read file://{_LONG}invoices.json once.",
+            f"Read {_LONG}invoices.json:42 once.",
+        ],
+    )
+    def test_a_file_name_after_another_path_is_credited(self, rule: str):
+        paths = [f"{self._LONG}{name}" for name in ("invoices.json", "shipments.json")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, rule, "L2") == (True, 3, 200)
+
+    def test_a_shared_file_name_does_not_say_which_folder(self):
+        folder = "/repo/" + "deep/" * 19
+        paths = [f"{folder}{name}/index.ts" for name in ("a", "b")]
+        loops = self._loops(self._repeat("Read", "file_path", *paths))
+        assert self._credit(loops, "Read index.ts once.", "L1", "L2") == (False, 0, 0)
+        assert self._credit(loops, "Read b/index.ts once.", "L1") == (True, 3, 400)
+        assert self._credit(loops, "Read b/index.ts once.", "L2") == (False, 0, 0)
+
+    @pytest.mark.parametrize(
+        ("tool", "field", "first", "second"),
+        [
+            ("Read", "file_path", f"{_LONG * 2}data-a.json", f"{_LONG * 2}data-b.json"),
+            (
+                "Bash",
+                "command",
+                f"pytest --rootdir {_LONG} -k invoices",
+                f"pytest --rootdir {_LONG} -k shipments",
+            ),
+        ],
+    )
+    def test_inputs_that_differ_after_the_part_shown_are_not_credited(
+        self, tool: str, field: str, first: str, second: str
+    ):
+        loops = self._loops(self._repeat(tool, field, first, second))
+        assert [(lp.ambiguous, lp.ref) for lp in loops] == [(True, ""), (True, "")]
+        assert self._credit(loops, f"Run {first} once.", "L1", "L2") == (False, 0, 0)
+
+    def test_only_the_loop_of_its_own_kind_keeps_a_reference(self):
+        calls = self._failed_and_repeated()
+        calls += [self._edit(i, "another edit") for i in range(8, 11)]
+        loops = self._loops(calls)
+        assert [(lp.is_error_loop, lp.ref, lp.ambiguous) for lp in loops] == [
+            (False, "", True),
+            (True, "L2", False),
+            (False, "", True),
+        ]
+
+    @pytest.mark.parametrize("ref", ["L3", "L", "1", "l1", ""])
+    def test_unknown_reference_is_not_credited(self, ref: str):
+        loops = self._loops(self._failed_and_repeated())
+        assert self._credit(loops, "Edit /repo/app.py once.", ref) == (False, 0, 0)
+
+    @pytest.mark.parametrize("path", ["/repo/app.py", "line\nbreak.py"])
+    def test_reference_the_digest_left_out_is_not_credited(self, path: str):
+        loops = self._loops(self._failed_and_repeated(path))
+        full = format_loops_for_digest(loops)
+        cut = format_loops_for_digest(loops, max_chars=len(full) - 10)
+        assert "loop_ref L1" in cut and "loop_ref L2" not in cut
+        assert creditable_loops(loops, full) == loops
+        assert creditable_loops(loops, cut) == loops[:1]
+
+    def test_reference_on_a_rule_about_something_else_is_not_credited(self):
+        loops = self._loops(self._failed_and_repeated())
+        assert self._credit(loops, "Run uv sync before pytest.", "L1") == (False, 0, 0)
+
+    def test_contents_stay_out_of_the_digest(self):
+        secret = "sk-synthetic-0123456789"
+        calls = self._two_payloads(f"API_KEY={secret}", f"API_KEY={secret}\nDEBUG=1")
+        digest = _build_digest(_project(), [SessionData(session_id="edits", tool_calls=calls)])
+        assert "synthetic" not in digest and "DEBUG" not in digest
+        assert '- [refetch-loop] Write: "settings.json" repeated 4x' in digest
+        assert '- [refetch-loop] Write: "settings.json" repeated 3x' in digest
+
+    def test_one_loop_on_a_file_needs_no_reference(self):
+        loops = self._loops(self._two_payloads()[:3])
+        assert loops[0].ref == ""
+        assert "loop_ref" not in format_loops_for_digest(loops)
+        assert self._credit(loops, "Write settings.json once.") == (True, 3, 200)
+
+    def test_reference_in_the_model_answer_reaches_the_weighting(self):
+        def rule(section: str, refs: object) -> dict:
+            content = "- Edit /repo/app.py once."
+            return {"section": section, "content": content, "loop_refs": refs}
+
+        answer = {
+            "context_file_rules": [rule("A", ["L2"]), rule("B", "L1"), rule("C", [1, None])],
+            "memory_file_rules": [rule("D", ["L1"]), rule("E", None)],
+        }
+        recs = _parse_llm_response(answer)
+        apply_loop_weighting(recs, self._loops(self._failed_and_repeated()))
+        assert {r.section: r.loop_occurrences for r in recs} == {
+            "A": 3,
+            "B": 0,
+            "C": 0,
+            "D": 5,
+            "E": 0,
+        }
+
+    def test_joined_sections_keep_both_references(self):
+        rules = [
+            {"section": "Writes", "content": f"- Rule {n}.", "loop_refs": [f"L{n}"]} for n in (1, 2)
+        ]
+        recs = _parse_llm_response({"context_file_rules": rules})
+        assert [r.loop_refs for r in recs] == [("L1", "L2")]
 
 
 def _mixed_calls() -> list[ToolCall]:

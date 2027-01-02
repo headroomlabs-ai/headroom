@@ -182,6 +182,9 @@ class Recommendation:
     # above one-off rules because their waste scales with repetition.
     is_loop_guardrail: bool = False
     loop_occurrences: int = 0  # Repetitions of the loop this rule guards against
+    # The digest's references ("L2") of the loops this rule prevents, as the
+    # model gave them back. Only checked against detected loops, never written.
+    loop_refs: tuple[str, ...] = ()
     # Preserve prior markdown-list items in the same section. This is opt-in
     # because most analyzers treat a re-surfaced section as authoritative.
     preserve_prior_items: bool = False
