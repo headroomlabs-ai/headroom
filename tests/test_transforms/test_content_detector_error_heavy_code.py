@@ -143,8 +143,43 @@ SyntaxError: expected ':'
     for i in range(6)
 )
 
+# An integer-keyed dict entry has the shape of a numbered Rust backtrace frame.
+_INTEGER_KEYS = (
+    _PYTHON
+    + """
 
-@pytest.mark.parametrize("code", [_PYTHON, _TYPESCRIPT], ids=["python", "typescript"])
+ERROR_TYPES: dict[int, str] = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    429: "rate_limit_error",
+}
+"""
+)
+
+_RUST_BACKTRACE = """thread 'main' panicked at src/settings.rs:42:10:
+called `Result::unwrap()` on an `Err` value: LoadError("settings.json")
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/59807616e/library/std/src/panicking.rs:697:5
+   1: core::panicking::panic_fmt
+             at /rustc/59807616e/library/core/src/panicking.rs:75:14
+   2: core::result::unwrap_failed
+             at /rustc/59807616e/library/core/src/result.rs:1704:5
+   3: app::settings::load
+             at ./src/settings.rs:42:10
+   4: app::main
+             at ./src/main.rs:7:20
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+"""
+
+# Frames cut out of the middle of a backtrace built without debug info.
+_RUST_FRAMES_ONLY = "".join(f"  {i:>2}: app::settings::load_error_{i}\n" for i in range(12))
+
+
+@pytest.mark.parametrize(
+    "code", [_PYTHON, _TYPESCRIPT, _INTEGER_KEYS], ids=["python", "typescript", "integer-keys"]
+)
 def test_error_heavy_source_is_code(code: str) -> None:
     log = _try_detect_log(code)
     assert log is not None and log.confidence >= 0.5, "sample must look like a log by keywords"
@@ -154,7 +189,17 @@ def test_error_heavy_source_is_code(code: str) -> None:
 
 @pytest.mark.parametrize(
     "log",
-    [_PYTEST, _PYTEST_FRAGMENT, _TRACEBACK, _TIMESTAMPED, _BARE_LEVELS, _RUSTC, _COMPILEALL],
+    [
+        _PYTEST,
+        _PYTEST_FRAGMENT,
+        _TRACEBACK,
+        _TIMESTAMPED,
+        _BARE_LEVELS,
+        _RUSTC,
+        _COMPILEALL,
+        _RUST_BACKTRACE,
+        _RUST_FRAMES_ONLY,
+    ],
     ids=[
         "pytest",
         "pytest-fragment",
@@ -163,6 +208,8 @@ def test_error_heavy_source_is_code(code: str) -> None:
         "bare-levels",
         "rustc",
         "compileall",
+        "rust-backtrace",
+        "rust-frames-only",
     ],
 )
 def test_logs_that_quote_code_stay_logs(log: str) -> None:

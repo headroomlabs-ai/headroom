@@ -296,7 +296,11 @@ static LOG_STRUCTURE_EXTRA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"^[E>] {3,}\S").unwrap(),
         // Traceback, panic and stack-frame lines that Python's `_LOG_PATTERNS`
         // has and `LOG_PATTERNS` lacks. They only guard here, so the log
-        // score above is unchanged.
+        // score above is unchanged. The numbered backtrace frame
+        // (`^\s+\d+: \S`) is left out: on its own it cannot be told from an
+        // integer-keyed dict entry such as `    400: "invalid_request_error",`,
+        // and a real backtrace also has a "stack backtrace:", "panicked at" or
+        // "at file:line:col" line, each of which is a log shape by itself.
         Regex::new(r"^\w*(Error|Exception):").unwrap(), // Python exception final line
         Regex::new(r"^\s*at\s+[\w.$/]+\(").unwrap(),    // JPMS module frames
         Regex::new(r"^\s*at async \S").unwrap(),        // Node async frame
@@ -305,7 +309,6 @@ static LOG_STRUCTURE_EXTRA_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         Regex::new(r"^\t\S+\.go:\d+ \+0x").unwrap(),
         Regex::new(r"^thread '[^']*' panicked at").unwrap(), // Rust panic
         Regex::new(r"^stack backtrace:").unwrap(),
-        Regex::new(r"^\s+\d+: \S").unwrap(),
         Regex::new(r"^\s+at \S+:\d+:\d+$").unwrap(),
         Regex::new(r"^Unhandled exception\.").unwrap(), // .NET
         Regex::new(r"^\s*at .+\) in .+:line \d+").unwrap(),
@@ -966,6 +969,71 @@ def load_or_default(path):
             detect_content_type(content).content_type,
             ContentType::SourceCode
         );
+    }
+
+    #[test]
+    fn integer_keyed_dict_is_not_a_backtrace_frame() {
+        let content = "\
+from json import loads
+import logging
+
+class LoadError(Exception):
+    pass
+
+def load(path):
+    try:
+        return loads(open(path).read())
+    except ValueError as error:
+        logging.error(\"bad settings: %s\", error)
+        raise LoadError(path) from error
+
+ERROR_TYPES: dict[int, str] = {
+    400: \"invalid_request_error\",
+    401: \"authentication_error\",
+    403: \"permission_error\",
+    429: \"rate_limit_error\",
+}
+";
+        assert!(try_detect_log(content).unwrap().confidence >= 0.5);
+        assert_eq!(
+            detect_content_type(content).content_type,
+            ContentType::SourceCode
+        );
+    }
+
+    #[test]
+    fn rust_backtraces_are_not_source_code() {
+        let backtrace = "\
+thread 'main' panicked at src/settings.rs:42:10:
+called `Result::unwrap()` on an `Err` value: LoadError(\"settings.json\")
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/59807616e/library/std/src/panicking.rs:697:5
+   1: core::panicking::panic_fmt
+             at /rustc/59807616e/library/core/src/panicking.rs:75:14
+   2: core::result::unwrap_failed
+             at /rustc/59807616e/library/core/src/result.rs:1704:5
+   3: app::settings::load
+             at ./src/settings.rs:42:10
+   4: app::main
+             at ./src/main.rs:7:20
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+"
+        .to_string();
+        // Frames cut out of the middle of a backtrace built without debug info.
+        let frames_only: String = (0..12)
+            .map(|i| format!("  {i:>2}: app::settings::load_error_{i}\n"))
+            .collect();
+        // `LOG_PATTERNS` has no backtrace shapes, so unlike Python these do
+        // not score as build output here. What the guard owes them is that
+        // they are never promoted to source code.
+        for log in [backtrace, frames_only] {
+            assert_ne!(
+                detect_content_type(&log).content_type,
+                ContentType::SourceCode,
+                "{log}"
+            );
+        }
     }
 
     #[test]

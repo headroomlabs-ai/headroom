@@ -231,6 +231,10 @@ _YAML_DOC_RE = re.compile(r"^---\s*$|^\.\.\.\s*$")
 _CONFIG_COMMENT_RE = re.compile(r"^\s*[#;]")
 
 # Log/build output patterns
+# "   3: core::panicking::panic_fmt". A dict entry with an integer key, such as
+# `    400: "invalid_request_error",`, has the same shape.
+_RUST_NUMBERED_FRAME = re.compile(r"^\s+\d+: \S")
+
 _LOG_PATTERNS = [
     re.compile(r"\b(ERROR|FAIL|FAILED|FATAL|CRITICAL)\b", re.IGNORECASE),
     re.compile(r"\b(WARN|WARNING)\b", re.IGNORECASE),
@@ -249,7 +253,7 @@ _LOG_PATTERNS = [
     re.compile(r"^\t\S+\.go:\d+ \+0x"),  # Go frame file line
     re.compile(r"^thread '[^']*' panicked at"),  # Rust panic
     re.compile(r"^stack backtrace:"),  # Rust backtrace header
-    re.compile(r"^\s+\d+: \S"),  # Rust numbered backtrace frame
+    _RUST_NUMBERED_FRAME,
     re.compile(r"^\s+at \S+:\d+:\d+$"),  # Rust/JS bare path frame sub-line
     re.compile(r"^Unhandled exception\."),  # .NET unhandled exception
     re.compile(r"^\s*at .+\) in .+:line \d+"),  # .NET frame with PDB info
@@ -267,8 +271,11 @@ _LOG_PATTERNS = [
 # The first three entries above match a level word anywhere on the line, which
 # error-handling source code is full of. The rest match the shape of a log line.
 _LOG_KEYWORD_PATTERNS = 3
+# A numbered frame is left out: on its own it cannot be told from an integer-keyed
+# dict entry, and a real backtrace also has a "stack backtrace:", "panicked at" or
+# "at file:line:col" line, each of which is a log shape by itself.
 _LOG_STRUCTURE_PATTERNS = (
-    *_LOG_PATTERNS[_LOG_KEYWORD_PATTERNS:],
+    *(p for p in _LOG_PATTERNS[_LOG_KEYWORD_PATTERNS:] if p is not _RUST_NUMBERED_FRAME),
     # A line that opens with its level: "ERROR: x", "[WARN] x", "error[E0425]: x",
     # "FAIL src/a.test.ts". Not "ERROR = 40", which is an assignment.
     re.compile(
