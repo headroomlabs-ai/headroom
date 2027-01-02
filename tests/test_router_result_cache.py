@@ -13,6 +13,7 @@ from headroom.transforms.content_router import (
     CompressionCache,
     ContentRouter,
     ContentRouterConfig,
+    _tokenizer_id,
     content_cache_key,
 )
 
@@ -614,6 +615,8 @@ def test_router_invalidates_cached_marker_when_store_cleared():
     text = "\n".join(f"2026-01-01 12:00:{i % 60:02d} INFO custom {i}" for i in range(251))
     msgs = [{"role": "tool", "tool_call_id": "t1", "content": text}]
 
+    tokenizer = Tokenizer(EstimatingTokenCounter())
+    router._runtime_tokenizer_id = _tokenizer_id(tokenizer)  # part of the key
     stored_key = custom_store.store(text, "[compressed]")
     cache_key = router._content_cache_key(text, bias=1.0, context="", gated=True)
     router._cache.put(
@@ -628,7 +631,7 @@ def test_router_invalidates_cached_marker_when_store_cleared():
     assert not router._cached_markers_retrievable(cache_key, compression_store=custom_store)
     second = router.apply(
         msgs,
-        Tokenizer(EstimatingTokenCounter()),
+        tokenizer,
         compression_store=custom_store,
         min_tokens_to_compress=10,
     )

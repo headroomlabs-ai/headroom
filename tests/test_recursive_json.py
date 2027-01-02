@@ -261,6 +261,15 @@ def test_router_never_drops_rows_without_a_marker_when_it_folds_text() -> None:
     assert json.loads(out[0])["ids"] == doc["ids"]
 
 
+def test_router_keeps_the_spacing_of_cut_json_held_in_json() -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    rows = json.dumps([{"id": i, "name": f"row {i}"} for i in range(60)], indent=4)
+    content = json.dumps({"stdout": rows[:-40] + "\n... truncated ..."}, separators=(",", ":"))
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    assert router._crush_with_folded_text(content, "", 1.0) is None
+
+
 def test_router_folds_search_output_held_in_json() -> None:
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
     from headroom.transforms.lossless_compaction import path_unheading
@@ -273,7 +282,8 @@ def test_router_folds_search_output_held_in_json() -> None:
     assert path_unheading(out["stdout"]) == paths
 
 
-def test_a_json_table_is_never_sent_when_it_costs_more_tokens() -> None:
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "cached_for_another_tokenizer"])
+def test_a_json_table_is_never_sent_when_it_costs_more_tokens(warm: bool) -> None:
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
     class QuoteCounter:
@@ -281,6 +291,10 @@ def test_a_json_table_is_never_sent_when_it_costs_more_tokens() -> None:
 
         def count_text(self, text: str) -> int:
             return len(text) // 4 + 2 * (text.count('"') + text.count("\\"))
+
+    class LengthCounter:
+        def count_text(self, text: str) -> int:
+            return len(text)
 
     tokens = QuoteCounter()
     rows = [{"a_rather_long_column_name": f'{i}"b"c"d'} for i in range(400)]
@@ -298,5 +312,8 @@ def test_a_json_table_is_never_sent_when_it_costs_more_tokens() -> None:
     ]
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     assert router.compress(content).compressed != content
+    if warm:
+        first = router.apply(messages, LengthCounter()).messages[2]["content"][0]["content"]
+        assert first != content
     sent = router.apply(messages, tokens).messages[2]["content"][0]["content"]
     assert tokens.count_text(sent) <= tokens.count_text(content)

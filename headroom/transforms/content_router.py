@@ -2478,12 +2478,21 @@ def _compression_cache_budget_bytes() -> int:
     return max(1, int(mb * 1024 * 1024))
 
 
+def _tokenizer_id(tokenizer: Any) -> str:
+    """Names how ``tokenizer`` counts. Accept ratios are measured with it, so
+    a result cached under one must not be reused under another."""
+    counter = getattr(tokenizer, "_counter", tokenizer)
+    vocabulary = getattr(counter, "encoding_name", None) or getattr(counter, "model", None)
+    return f"{type(counter).__name__}:{vocabulary}:{getattr(counter, '_fixed_ratio', None)}"
+
+
 def content_cache_key(
     content: str,
     target_ratio: float | None,
     gated: bool = False,
     *,
     kompress_model: str | None = None,
+    tokenizer: str | None = None,
     force_kompress: bool = False,
     skip_kompress: bool = False,
     bias: float = 1.0,
@@ -2505,6 +2514,7 @@ def content_cache_key(
                 target_ratio,
                 gated,
                 kompress_model,
+                tokenizer,
                 force_kompress,
                 skip_kompress,
                 bias,
@@ -3622,6 +3632,7 @@ class _PerRequestRuntimeState:
     force_kompress: bool = False
     skip_kompress: bool = False
     kompress_model: str | None = None
+    tokenizer_id: str | None = None
     tool_call_args: dict[str, str] = field(default_factory=dict)
     tool_call_commands: dict[str, str] = field(default_factory=dict)
     # Read protection (HEADROOM_PROTECT_READS): which tool_use_ids / message
@@ -3841,7 +3852,7 @@ class ContentRouter(Transform):
         # clear (no LRU bookkeeping — this is a within-request hit, not a
         # long-lived cache; `_cache` is the cross-request one).
         self._lossless_first_memo: dict[
-            tuple[int, int, CompressionStrategy, int], tuple[str, str | None]
+            tuple[int, int, CompressionStrategy, bool, int], tuple[str, str | None]
         ] = {}
         # Companion memo for the third-party half of STAGE 0, keyed by content
         # (plus the provider generation) but NOT by strategy — the provider
@@ -4086,6 +4097,14 @@ class ContentRouter(Transform):
     @_runtime_kompress_model.setter
     def _runtime_kompress_model(self, value: str | None) -> None:
         self._get_local_runtime_state().kompress_model = value
+
+    @property
+    def _runtime_tokenizer_id(self) -> str | None:
+        return self._runtime_state_var.get().tokenizer_id
+
+    @_runtime_tokenizer_id.setter
+    def _runtime_tokenizer_id(self, value: str | None) -> None:
+        self._get_local_runtime_state().tokenizer_id = value
 
     @property
     def _tool_call_args(self) -> dict[str, str]:
@@ -4974,9 +4993,12 @@ class ContentRouter(Transform):
         )
 
     def _lossless_first(
-        self, content: str, strategy: CompressionStrategy
+        self, content: str, strategy: CompressionStrategy, *, exact: bool = False
     ) -> tuple[str, str | None]:
         """Byte/data-lossless first pass (intended design: always runs, pre-lossy).
+
+        ``exact`` tries only the folds that have an exact inverse: not the ones
+        that keep every value but change the spacing, nor a provider's.
 
         Maps the (content-detected) strategy to its format-native lossless fold —
         SEARCH -> ripgrep --heading form, LOG -> run-collapse, DIFF
@@ -5012,7 +5034,7 @@ class ContentRouter(Transform):
         # that DEPENDS on the registered provider, so a provider registered (or
         # cleared) after a block was first folded must not be served the old
         # answer forever.
-        memo_key = (hash(content), len(content), strategy, get_lossless_generation())
+        memo_key = (hash(content), len(content), strategy, exact, get_lossless_generation())
         memoized = memo.get(memo_key)
         if memoized is not None:
             return memoized
@@ -5064,7 +5086,11 @@ class ContentRouter(Transform):
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
         # Cut JSON is still labelled JSON, whose own compressors need it whole.
-        if _lossless_compaction_enabled() and not self._keeps_file_bytes(content, strategy):
+        if (
+            not exact
+            and _lossless_compaction_enabled()
+            and not self._keeps_file_bytes(content, strategy)
+        ):
             for cut_json in (minify_cut_json(content), table_cut_json(content)):
                 if cut_json is not None and len(cut_json) < len(best):
                     best, best_label = cut_json, "lossless_cut_json"
@@ -5074,6 +5100,7 @@ class ContentRouter(Transform):
         keep = (CompressionStrategy.DIFF, CompressionStrategy.PASSTHROUGH)
         if (
             strategy not in keep
+            and not exact
             and not self.config.lossless
             and _lossless_compaction_enabled()
             and not self._looks_like_diff(content)
@@ -5095,7 +5122,11 @@ class ContentRouter(Transform):
         # inverse check, and a Kompressed/reflowed hunk breaks `git apply`. The
         # built-in path can at least reason about its own fold; a third-party one
         # we cannot, so we simply never offer it diff content.
-        if strategy is not CompressionStrategy.DIFF and not self._looks_like_diff(content):
+        if (
+            not exact
+            and strategy is not CompressionStrategy.DIFF
+            and not self._looks_like_diff(content)
+        ):
             best, best_label = self._apply_lossless_provider(content, best, best_label)
 
         # Plain dict operations only: this is a pure-function cache, so a racing
@@ -6522,9 +6553,7 @@ class ContentRouter(Transform):
             strategy = self._strategy_from_detection_type(_detect_content(text).content_type)
             if self._keeps_file_bytes(text, strategy):
                 return text
-            folded_text, label = self._lossless_first(text, strategy)
-            # Closing up a layout changes the spacing: not exact.
-            return text if label == "lossless_layout" else folded_text
+            return self._lossless_first(text, strategy, exact=True)[0]
 
         if not _content_is_valid_json(content):
             return None
@@ -8007,6 +8036,7 @@ class ContentRouter(Transform):
         # they take when the model isn't ready. Wins over force_kompress.
         self._runtime_skip_kompress: bool = bool(kwargs.get("skip_kompress", False))
         self._runtime_kompress_model: str | None = kwargs.get("kompress_model")
+        self._runtime_tokenizer_id: str | None = _tokenizer_id(tokenizer)
         # F2.2: capture the per-request CompressionPolicy so
         # ``_record_to_toin`` can gate TOIN writes on
         # ``policy.toin_read_only``. ``None`` when the caller didn't
@@ -9581,6 +9611,7 @@ class ContentRouter(Transform):
             self._runtime_target_ratio,
             gated=gated,
             kompress_model=self._runtime_kompress_model,
+            tokenizer=self._runtime_tokenizer_id,
             force_kompress=self._runtime_force_kompress,
             skip_kompress=self._runtime_skip_kompress,
             bias=bias,

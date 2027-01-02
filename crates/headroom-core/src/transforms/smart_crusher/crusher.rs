@@ -605,7 +605,9 @@ impl SmartCrusher {
     }
 
     /// Bytes of readable text (anything but base64) that `crushed` hides
-    /// behind opaque markers `parsed` did not already hold.
+    /// behind opaque markers `parsed` did not already hold, or in rows it
+    /// dropped. Of a dropped row only the long texts count, the ones an
+    /// opaque marker could have replaced: sampling short records stays.
     fn hidden_text_bytes(&self, crushed: &Value, parsed: &Value) -> usize {
         let Some(store) = &self.ccr_store else {
             return 0;
@@ -615,7 +617,11 @@ impl SmartCrusher {
         let mut stack = vec![crushed];
         while let Some(v) = stack.pop() {
             match v {
-                Value::String(s) => {
+                Value::String(s) if s.contains("<<ccr:") => {
+                    if let Some(inner) = try_parse_json_container(s) {
+                        total += self.hidden_text_bytes(&inner, parsed);
+                        continue;
+                    }
                     for marker in s.split("<<ccr:").skip(1) {
                         let hash = hex_prefix(marker);
                         let kind = &marker[hash.len()..];
@@ -627,12 +633,32 @@ impl SmartCrusher {
                         }
                     }
                 }
-                Value::Array(xs) => stack.extend(xs),
+                Value::Array(xs) => {
+                    let sampled = xs.last().and_then(|l| self.sampled_rows(l, &existing));
+                    match sampled {
+                        Some(rows) => {
+                            total += long_text_bytes(&rows).saturating_sub(long_text_bytes(v));
+                        }
+                        None => stack.extend(xs),
+                    }
+                }
                 Value::Object(o) => stack.extend(o.values()),
                 _ => {}
             }
         }
         total
+    }
+
+    /// The rows an array held before sampling, when `last` is its
+    /// dropped-rows sentinel (one that `existing` did not already hold).
+    fn sampled_rows(&self, last: &Value, existing: &BTreeSet<&str>) -> Option<Value> {
+        let sentinel = last.as_str().or_else(|| last["_ccr_dropped"].as_str())?;
+        let marker = sentinel.split("<<ccr:").nth(1)?;
+        let hash = hex_prefix(marker);
+        if !marker.ends_with("_offloaded>>") || existing.contains(hash) {
+            return None;
+        }
+        serde_json::from_str(&self.ccr_store.as_ref()?.get(hash)?).ok()
     }
 
     /// Maximum recursion depth for nested JSON. Mirrors Python's
@@ -1476,6 +1502,28 @@ fn value_references(value: &Value) -> BTreeSet<&str> {
         }
     }
     refs
+}
+
+/// Bytes of the strings in `value` that an opaque marker could replace,
+/// base64 aside.
+fn long_text_bytes(value: &Value) -> usize {
+    let cfg = ClassifyConfig::default();
+    let mut total = 0;
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => match classify_cell(v, &cfg) {
+                CellClass::Opaque(super::compaction::OpaqueKind::Base64Blob) => {}
+                CellClass::Opaque(_) => total += s.len(),
+                CellClass::StringifiedJson(inner) => total += long_text_bytes(&inner),
+                _ => {}
+            },
+            Value::Array(xs) => stack.extend(xs),
+            Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+    total
 }
 
 fn hex_prefix(s: &str) -> &str {
@@ -3120,6 +3168,33 @@ mod tests {
             .compressed;
         assert!(!out.contains("<<ccr:"), "hidden: {out}");
         assert!(out.contains("{id:int,body:string}"), "no table: {out}");
+    }
+
+    #[test]
+    fn rows_that_hold_most_of_the_text_are_never_dropped() {
+        // A dotted key does not survive the table check, so these rows used
+        // to be sampled.
+        let c = SmartCrusher::new(SmartCrusherConfig::default());
+        let text = |i: usize| format!("failure {i} {}", "in the billing worker ".repeat(25));
+        let rows: Vec<Value> = (0..200)
+            .map(|i| json!({"n": i, "log.message": text(i), "level": "info"}))
+            .collect();
+        let texts: Vec<Value> = (0..40).map(|i| json!(text(i))).collect();
+        let inside = json!({"result": json!(rows).to_string()});
+        for doc in [json!(rows), json!({"texts": texts}), inside] {
+            let out = c.crush(&doc.to_string(), "", 1.0).compressed;
+            assert!(!out.contains("<<ccr:"), "hidden: {out}");
+        }
+    }
+
+    #[test]
+    fn short_rows_can_still_be_sampled() {
+        let c = SmartCrusher::new(SmartCrusherConfig::default());
+        let ids: Vec<Value> = (0..300).map(|i| json!(format!("id-{i}"))).collect();
+        let out = c
+            .crush(&json!({"ids": ids}).to_string(), "", 1.0)
+            .compressed;
+        assert!(out.contains("_items_offloaded>>"), "{out}");
     }
 
     #[test]
