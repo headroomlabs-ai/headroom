@@ -1304,6 +1304,8 @@ def _apply_state_level(config: ProxyConfig, level: str) -> None:
     in-memory store that keeps content for a later turn; those stores consult
     ``paths.retains_content()`` directly.
     """
+    from headroom.cache.prefix_replay import prefix_replay_enabled
+
     _check_state_level(config, level)
     config.stateless = True
     config.cache_enabled = False
@@ -1312,7 +1314,8 @@ def _apply_state_level(config: ProxyConfig, level: str) -> None:
         logger.info(
             "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "
             "snapshots and compression caches request-scoped, router result and "
-            "thinking caches off"
+            "thinking caches off, replay memo off, prefix mode %s",
+            "replay" if prefix_replay_enabled() else "track (earlier turns may change bytes)",
         )
     else:
         logger.info(

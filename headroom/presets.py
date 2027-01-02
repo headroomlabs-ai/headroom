@@ -35,6 +35,10 @@ _STATELESS = {
     "ROUTEMEGOOD_PERSIST": "0",
     # Read by builds that know HEADROOM_STATE; ignored by older ones.
     "HEADROOM_STATE": "no_content",
+    # Recompute the frozen prefix from each request, so replicas and restarts
+    # send the same bytes without a shared store. The replay memo keeps its
+    # default: no_content allows content in process memory.
+    "HEADROOM_PREFIX_MODE": "replay",
 }
 
 PRESETS: dict[str, dict[str, str]] = {

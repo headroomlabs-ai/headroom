@@ -92,12 +92,14 @@ _TOOL = {
 }
 
 
-def _drive_two_turns(config: ProxyConfig | None = None):
+def _drive_two_turns(config: ProxyConfig | None = None, sent: list | None = None):
     client = TestClient(create_app(config or _config()))
     with client:
         proxy = client.app.state.proxy
 
         async def upstream(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001, ANN003
+            if sent is not None:
+                sent.append(body["messages"])
             return httpx.Response(
                 200,
                 json={
@@ -162,6 +164,39 @@ def test_state_none_keeps_no_prompt_content_between_requests(monkeypatch):
     # The Responses unit cache sits above the router; it must not keep units either.
     proxy._store_openai_responses_cached_unit("unit", CANARY)
     assert proxy._get_openai_responses_cached_unit("unit") is None
+
+
+def test_state_none_resends_previous_turn_bytes(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    sent: list = []
+    config = _config()
+    config.mode = "cache"  # the CLI default
+    config.ccr_inject_tool = True  # lossy cuts need the retrieval tool
+    _drive_two_turns(config, sent=sent)
+
+    first, second = sent
+    assert first != _turns()[0]  # compressed
+    assert second[: len(first)] == first
+
+
+def test_state_none_compress_keeps_a_callers_pinned_prefix(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    client = TestClient(
+        create_app(_config()), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    )
+    pinned = _turns()[0]  # holds a log that compression would otherwise cut
+    messages = pinned + [{"role": "user", "content": "next"}]
+    with client:
+        body = client.post(
+            "/v1/compress",
+            json={
+                "model": "claude-sonnet-4-5",
+                "messages": messages,
+                "config": {"frozen_message_count": len(pinned)},
+            },
+        ).json()
+
+    assert body["messages"][: len(pinned)] == pinned
 
 
 def test_state_full_keeps_session_memory():
@@ -300,4 +335,4 @@ def test_state_none_usage_relay_answers_a_live_session(monkeypatch):
 
     assert relayed.status_code == 200, relayed.text
     assert relayed.json()["applied"] is False
-    assert relayed.json()["reason"] == "no_transcript_retained"
+    assert relayed.json()["reason"] == "prefix_replay"
