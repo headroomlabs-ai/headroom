@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import random
 
 import pytest
 
@@ -286,4 +287,24 @@ def test_slash_only_chunks_at_nonstandard_width_still_elided():
 
 def test_long_encoded_chunks_still_elided():
     line = " ".join(["ABc/DEF2" * 64] * 6)
+    assert elide_dense_lines(line)[1] == 1
+
+
+def _wide_csv() -> str:
+    rng = random.Random(37)
+    rows = [["station"] + [f"sensor_{j}" for j in range(56)]]
+    rows += [[f"S{i}"] + [str(rng.randrange(100000, 999999)) for _ in range(56)] for i in range(10)]
+    rows[5][28] = "OUT_OF_RANGE"
+    return "\n".join(",".join(row) for row in rows)
+
+
+@pytest.mark.parametrize("wrap", ["{}", "Output:\n{}", "```csv\n{}\n```"])
+def test_wide_csv_rows_are_kept_through_the_router(wrap):
+    data = wrap.format(_wide_csv())
+    out = ContentRouter(ContentRouterConfig()).compress(data, context="tool_result").compressed
+    assert out == data
+
+
+def test_comma_heavy_minified_code_is_still_elided():
+    line = MINIFIED_JS.replace(";", ",").replace("=", ":")
     assert elide_dense_lines(line)[1] == 1

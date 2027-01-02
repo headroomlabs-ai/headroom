@@ -41,6 +41,21 @@ TAIL_CHARS = 80
 # Require path punctuation so space-separated chunks of an encoding still qualify
 # for elision. A source reference can include a git ref and a line range.
 _PATH_TOKEN = re.compile(r"(?:[\w.-]+:)?[\w.@+~/\\-]+(?::[\d,-]+)?")
+# A wide CSV row has many short cells and none of the syntax that minified code,
+# markup or key=value dumps carry.
+MIN_CSV_CELLS = 8
+_QUOTED_CELL = re.compile(r'"(?:[^"]|"")*"')
+_CODE_SYNTAX = re.compile(r"[{}()\[\]<>;=]")
+
+
+def _is_csv_row(line: str) -> bool:
+    bare = _QUOTED_CELL.sub('""', line)
+    cells = bare.split(",")
+    return (
+        len(cells) >= MIN_CSV_CELLS
+        and max(map(len, cells)) < MIN_LINE_CHARS
+        and not _CODE_SYNTAX.search(bare)
+    )
 
 
 def _looks_like_wrapped_base64(tokens: list[str]) -> bool:
@@ -106,6 +121,8 @@ def is_dense_line(line: str) -> bool:
         return False
     stripped = line.strip()
     if stripped[:1] in "{[" and stripped[-1:] in "}]":
+        return False
+    if _is_csv_row(stripped):
         return False
     # A label can precede compact JSON. Eliding that line would silently
     # rewrite its values even when the JSON record guard skipped Kompress.
