@@ -17,6 +17,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from headroom.proxy.server import ProxyConfig, create_app
+from headroom.transforms.compaction_codec import expand_compacted
 
 
 @pytest.fixture
@@ -637,10 +638,8 @@ class TestCompressEndpointLossyInlineMode:
         assert "same as msg" not in second
         assert "finished job 399" in second
 
-    @pytest.mark.parametrize(
-        ("repetitions", "strategy"), [(1, "json_minifier"), (20, "smart_crusher")]
-    )
-    def test_lossy_inline_emits_no_ccr_markers(self, client, repetitions, strategy):
+    @pytest.mark.parametrize("repetitions", [1, 20])
+    def test_lossy_inline_emits_no_ccr_markers(self, client, repetitions):
         messages = self._big_tool_message(repetitions=repetitions)
         response = client.post(
             "/v1/compress",
@@ -664,23 +663,31 @@ class TestCompressEndpointLossyInlineMode:
         assert data["tokens_after"] < data["tokens_before"]
         assert data["tokens_saved"] == data["tokens_before"] - data["tokens_after"]
 
-        original_rows = json.loads(messages[1]["content"])
+        # Nothing else gives the model the rows back, so the table must hold them all.
         tool = next(message for message in data["messages"] if message["role"] == "tool")
-        compressed_rows, _ = json.JSONDecoder().raw_decode(tool["content"])
-        if repetitions == 1:
-            assert compressed_rows == original_rows
-        else:
-            assert len(compressed_rows) < len(original_rows)
-            assert {json.dumps(row, sort_keys=True) for row in compressed_rows} == {
-                json.dumps(row, sort_keys=True) for row in original_rows
-            }
-        assert strategy in {transform.split(":")[1] for transform in data["transforms_applied"]}
+        assert expand_compacted(tool["content"]) == json.loads(messages[1]["content"])
+        assert "smart_crusher" in {t.split(":")[1] for t in data["transforms_applied"]}
+
+    def test_lossy_inline_minifies_json_without_rows(self, client):
+        messages = self._big_tool_message()
+        config = {f"key_{i}": {"host": f"h{i}", "ports": [i, i + 1]} for i in range(100)}
+        messages[1]["content"] = json.dumps(config, indent=2)
+        response = client.post(
+            "/v1/compress",
+            json={"messages": messages, "model": "gpt-4", "config": {"mode": "lossy_inline"}},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        tool = next(message for message in data["messages"] if message["role"] == "tool")
+        assert json.loads(tool["content"]) == config
+        assert data["tokens_saved"] > 0
+        assert "json_minifier" in {t.split(":")[1] for t in data["transforms_applied"]}
 
     def test_lossy_inline_preserves_no_op_tool_content(self, client):
         messages = self._big_tool_message()
-        messages[1]["content"] = json.dumps(
-            json.loads(messages[1]["content"]), separators=(",", ":")
-        )
+        # Compact JSON without rows: nothing to minify, nothing to tabulate.
+        config = {f"key_{i}": {"host": f"h{i}", "ports": [i, i + 1]} for i in range(100)}
+        messages[1]["content"] = json.dumps(config, separators=(",", ":"))
         original = messages[1]["content"]
         response = client.post(
             "/v1/compress",
