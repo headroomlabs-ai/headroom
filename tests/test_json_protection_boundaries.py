@@ -50,3 +50,9 @@ def test_invalid_wrapper_parsing_has_a_linear_character_budget(monkeypatch):
     _spans, complete = scan_json_documents(text)
     assert not complete
     assert parsed_chars <= 4 * len(text) + 4096
+
+
+def test_a_test_log_printed_as_a_string_literal_is_kept():
+    progress = "".join(f"{'.' * 72} [{i:3d}%]\n" for i in range(1, 60))
+    text = repr(progress + "PytestRemovedIn8Warning: use setup_method\n471 passed\n")
+    assert elide_dense_lines(text) == (text, 0)

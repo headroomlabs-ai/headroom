@@ -104,6 +104,10 @@ def is_dense_line(line: str) -> bool:
         return False
     if not line.isascii() and n - len(line.encode("ascii", "ignore")) > n * MAX_NON_ASCII_RATIO:
         return False
+    # Text printed as a string literal holds its line breaks as ``\\n``: many
+    # short lines, not one long one. A bundle still has long runs between them.
+    if max(map(len, line.split("\\n"))) < MIN_LINE_CHARS:
+        return False
     stripped = line.strip()
     if stripped[:1] in "{[" and stripped[-1:] in "}]":
         return False

@@ -347,7 +347,14 @@ impl SearchCompressor {
         let mut stats = SearchCompressorStats::default();
         let parsed = self.parse_search_results(content, &mut stats);
 
-        if parsed.is_empty() && stats.lines_oversized == 0 {
+        // Only matches are kept, so text that is partly something else, such as
+        // a Python traceback (`file.py:12: in f`), would lose its message.
+        // grep's own `--` separators do not count.
+        let separators = content.split('\n').filter(|l| l.trim() == "--").count();
+        let other_lines = stats.lines_unparsed.saturating_sub(separators);
+        let mixed = other_lines * MAX_OTHER_LINE_SHARE > stats.lines_scanned - separators;
+
+        if mixed || (parsed.is_empty() && stats.lines_oversized == 0) {
             return (
                 SearchCompressionResult {
                     compressed: content.to_string(),
@@ -829,6 +836,9 @@ enum ScanTier {
     Dash,
     Permissive,
 }
+
+/// Text is left alone when more than one line in this many is not a match.
+const MAX_OTHER_LINE_SHARE: usize = 10;
 
 /// Longest single search line the parser will scan. Longer lines are treated
 /// as unparseable: per-line indexes and marker walks are linear in line
@@ -1412,6 +1422,33 @@ mod tests {
         let (file, line_no, _) = parse_match_line(&past_cap).unwrap();
         assert_eq!(file, "ax");
         assert_eq!(line_no, 1);
+    }
+
+    #[test]
+    fn a_traceback_keeps_its_error_message() {
+        let mut text = String::from("=== FAILURES ===\n");
+        for i in 0..20 {
+            text.push_str(&format!(
+                "pkg/mod_{i}.py:{i}0: in call_{i}\n    return run({i})\n"
+            ));
+        }
+        text.push_str("E   pkg.errors.StaleWarning: data is 37 days old\n");
+        let store = InMemoryCcrStore::new();
+        let c = SearchCompressor::new(SearchCompressorConfig::default());
+        let (r, _) = c.compress_with_store(&text, "", 1.0, Some(&store));
+        assert_eq!(r.compressed, text);
+    }
+
+    #[test]
+    fn grep_separators_and_a_header_line_do_not_stop_compression() {
+        let mut text = String::from("Exit code: 0\n");
+        for i in 0..200 {
+            text.push_str(&format!("src/a.py:{}:value = compute({i})\n--\n", i + 1));
+        }
+        let store = InMemoryCcrStore::new();
+        let c = SearchCompressor::new(SearchCompressorConfig::default());
+        let (r, _) = c.compress_with_store(&text, "", 1.0, Some(&store));
+        assert!(r.compressed.len() < text.len() / 2, "{}", r.compressed);
     }
 
     #[test]

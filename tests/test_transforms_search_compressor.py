@@ -29,12 +29,11 @@ def test_compress_scores_caps_and_summarizes_search_results() -> None:
             "src/auth.py:12:plain auth line",
             "src/auth.py:13:another auth line",
             "src/db.py:2:warning token expired",
-            "not a match",
         ]
     )
     result = compressor.compress(content, context="find auth error")
 
-    # "not a match" is not a search row; both files are parsed.
+    # Both files are parsed.
     assert result.original_match_count == 5
     assert result.files_affected == 2
     # The error line ranks first and is kept; auth.py is capped at 3 matches.
