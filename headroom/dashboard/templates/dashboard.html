@@ -2738,25 +2738,25 @@
                     return this.formatDate(first) + ' to ' + this.formatDate(last);
                 },
 
+                // Mean of the buckets shown. Lifetime would not do: it also
+                // counts requests trimmed out of the stored history, which no
+                // bucket covers once the history is past its retention limit.
+                averageBucketTokensSaved(buckets) {
+                    if (!buckets || buckets.length === 0) return 0;
+                    const total = buckets.reduce((sum, bucket) => sum + (bucket.tokens_saved || 0), 0);
+                    return Math.round(total / buckets.length);
+                },
+
                 get historyAverageTokensPerDay() {
-                    const daily = this.historyStats.series?.daily || [];
-                    const lifetime = this.historyStats.lifetime?.tokens_saved || 0;
-                    if (daily.length === 0) return 0;
-                    return Math.round(lifetime / daily.length);
+                    return this.averageBucketTokensSaved(this.historyStats.series?.daily);
                 },
 
                 get historyAverageTokensPerWeek() {
-                    const weekly = this.historyStats.series?.weekly || [];
-                    const lifetime = this.historyStats.lifetime?.tokens_saved || 0;
-                    if (weekly.length === 0) return 0;
-                    return Math.round(lifetime / weekly.length);
+                    return this.averageBucketTokensSaved(this.historyStats.series?.weekly);
                 },
 
                 get historyAverageTokensPerMonth() {
-                    const monthly = this.historyStats.series?.monthly || [];
-                    const lifetime = this.historyStats.lifetime?.tokens_saved || 0;
-                    if (monthly.length === 0) return 0;
-                    return Math.round(lifetime / monthly.length);
+                    return this.averageBucketTokensSaved(this.historyStats.series?.monthly);
                 },
 
                 get recentDailyHistory() {
