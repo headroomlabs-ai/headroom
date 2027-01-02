@@ -460,6 +460,7 @@ class FTS5TextIndex:
         """
         # Check if exists first
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "SELECT user_id, session_id, category FROM memory_fts WHERE memory_id = ?",
                 (memory_id,),
@@ -468,11 +469,16 @@ class FTS5TextIndex:
             if row is None:
                 return False
 
-            # Re-index with new content
-            metadata = {
-                "user_id": row["user_id"],
-                "session_id": row["session_id"],
-                "category": row["category"],
-            }
-            self.index(memory_id, content, metadata)
+            # Replace on the same connection so the lookup and update stay atomic
+            # and do not open a nested SQLite handle (which can hit a lock) or
+            # discard the stored category.
+            conn.execute("DELETE FROM memory_fts WHERE memory_id = ?", (memory_id,))
+            conn.execute(
+                """
+                INSERT INTO memory_fts (memory_id, content, user_id, session_id, category)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (memory_id, content, row["user_id"], row["session_id"], row["category"]),
+            )
+            conn.commit()
             return True
