@@ -136,6 +136,7 @@ def is_error_content(content: str) -> bool:
 _TOOL_NAME_MAP: dict[str, str] = {
     # Shell / command execution
     "shell": "Bash",
+    "shell_command": "Bash",
     "run_shell_command": "Bash",
     "execute_command": "Bash",
     "exec_command": "Bash",

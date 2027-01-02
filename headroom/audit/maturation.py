@@ -177,13 +177,13 @@ def simulate_codex_maturation(root: Path) -> MaturationSimReport:
     """Run the maturation simulation over Codex shell-based transcripts.
 
     Codex has no structured ``Read`` tool. It reads files through
-    ``exec_command`` calls such as ``cat``, ``sed -n``, and ``head``.
+    ``exec_command`` and ``shell_command`` calls such as ``cat``, ``sed -n``, and ``head``.
     This mirrors ``simulate_maturation`` with the Codex command classifier
     so ``headroom audit-reads --codex --simulate-maturation`` sizes the
     same read-maturation policy from Codex traffic instead of returning an
     all-zero Claude-only simulation.
     """
-    from headroom.audit.codex import classify_command
+    from headroom.audit.codex import classify_codex_call
 
     r = MaturationSimReport()
     next_touch_gaps: list[int] = []
@@ -204,15 +204,9 @@ def simulate_codex_maturation(root: Path) -> MaturationSimReport:
                         continue
                     pl = line.get("payload") or {}
                     t = pl.get("type")
-                    if t == "function_call" and pl.get("name") == "exec_command":
+                    if t == "function_call" and pl.get("name") in ("exec_command", "shell_command"):
                         turn += 1
-                        try:
-                            args = json.loads(pl.get("arguments", "{}"))
-                        except (json.JSONDecodeError, TypeError):
-                            args = {}
-                        cat, fpath, partial = classify_command(
-                            args.get("cmd", ""), args.get("workdir", "")
-                        )
+                        cat, fpath, partial = classify_codex_call(pl)
                         pending[pl.get("call_id", "")] = (cat, fpath, partial, turn)
                         if cat == "read" and fpath:
                             r.read_calls += 1
