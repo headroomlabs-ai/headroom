@@ -261,13 +261,21 @@ def test_router_never_drops_rows_without_a_marker_when_it_folds_text() -> None:
     assert json.loads(out[0])["ids"] == doc["ids"]
 
 
-def test_router_keeps_the_spacing_of_cut_json_held_in_json() -> None:
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        json.dumps([{"value": i} for i in range(60)], indent=4)[:-2],
+        json.dumps([{"id": i, "name": f"row {i}"} for i in range(60)], indent=4)[:-40]
+        + "\n... truncated ...",
+    ],
+    ids=["cut", "cut_with_notice"],
+)
+def test_router_keeps_the_spacing_of_cut_json_held_in_json(stdout: str) -> None:
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
-    rows = json.dumps([{"id": i, "name": f"row {i}"} for i in range(60)], indent=4)
-    content = json.dumps({"stdout": rows[:-40] + "\n... truncated ..."}, separators=(",", ":"))
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
-    assert router._crush_with_folded_text(content, "", 1.0) is None
+    out = router.compress(json.dumps({"exit": 0, "stdout": stdout})).compressed
+    assert json.loads(out)["stdout"] == stdout
 
 
 def test_router_folds_search_output_held_in_json() -> None:
