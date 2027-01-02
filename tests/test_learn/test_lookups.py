@@ -387,3 +387,164 @@ def test_repeated_lookups_alone_are_reason_to_analyze(mock_call_llm: MagicMock, 
 
     mock_call_llm.assert_called_once()
     assert "read a.py: 3 sessions" in mock_call_llm.call_args[0][0]
+
+
+def _codex_windows(command: str, n: int = 0) -> ToolCall:
+    # Codex on Windows records each call's directory and runs it in PowerShell.
+    return _call("Bash", n, command=command, workdir="C:\\repo")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat src\\app.py",
+        "cat C:\\repo\\src\\app.py",
+        "Get-Content src\\app.py",
+        "Get-Content -Path 'src\\app.py' -TotalCount 50",
+        "gc -LiteralPath:src\\app.py -Raw",
+        "type src/app.py",
+        "cd src; Get-Content app.py",
+        "Get-Content src\\app.py | Select-Object -First 5",
+    ],
+)
+def test_a_powershell_read_keys_like_any_other_read_of_the_file(command: str) -> None:
+    roots = (Path("C:/repo"),)
+    assert lookup_keys(_codex_windows(command), roots) == [("read", "src/app.py")]
+
+
+def test_powershell_keeps_backslashes_in_search_patterns_and_paths():
+    roots = (Path("C:/repo"),)
+    keys = lookup_keys(_codex_windows('rg -n "foo\\(" src\\services'), roots)
+    assert keys == [("search", '"foo\\(" in src/services')]
+    # A redirected Get-Content writes a file; it is not a lookup.
+    assert lookup_keys(_codex_windows("Get-Content src\\app.py > out.txt"), roots) == []
+
+
+def test_three_sessions_reading_one_file_through_powershell_are_one_repeated_lookup():
+    roots = (Path("C:/repo"),)
+    sessions = [
+        _session("s1", _codex_windows("Get-Content src\\app.py", 1)),
+        _session("s2", _codex_windows("cat src/app.py", 2)),
+        _session("s3", _codex_windows("Get-Content -Path C:\\repo\\src\\app.py -TotalCount 80", 3)),
+    ]
+
+    [lookup] = detect_repeated_lookups(sessions, roots)
+
+    assert (lookup.kind, lookup.target, lookup.sessions) == ("read", "src/app.py", 3)
+
+
+def test_posix_codex_calls_keep_posix_rules():
+    # `type` is a shell builtin, not a read, and `\|` stays a grep alternation.
+    keys = lookup_keys(_call("Bash", 0, command="type src/app.py", workdir="/repo"), (ROOT,))
+    assert keys == []
+    grep = _call("Bash", 1, command="grep -n 'a\\|b' src/app.py", workdir="/repo")
+    assert lookup_keys(grep, (ROOT,)) == [("search", '"a\\|b" in src/app.py')]
+
+
+def test_a_powershell_path_array_is_one_read_per_file():
+    command = "Get-Content -Path src\\app.py,src\\util.py -TotalCount 5"
+
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "src/app.py"),
+        ("read", "src/util.py"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # The backtick escapes `;` in PowerShell, so the file is `a;b.txt`.
+        ("Get-Content a`;b.txt", [("read", "a;b.txt")]),
+        ("Get-Content 'a;b.txt'", [("read", "a;b.txt")]),
+        # Unescaped, `;` ends the statement: `Get-Content a`, then `b.txt`.
+        ("Get-Content a;b.txt", [("read", "a")]),
+        ("Get-Content -ErrorAction Stop a.txt; gc b.txt", [("read", "a.txt"), ("read", "b.txt")]),
+    ],
+)
+def test_powershell_escaped_semicolon_stays_in_the_filename(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+def test_posix_backslash_still_escapes_a_semicolon():
+    tc = _call("Bash", 0, command="cat a\\;b.txt; grep -n 'x' c.py")
+    assert lookup_keys(tc, (ROOT,)) == [("read", "a;b.txt"), ("search", '"x" in c.py')]
+
+
+def test_a_quoted_comma_is_part_of_one_powershell_filename():
+    command = "Get-Content -LiteralPath 'report,final.txt'"
+
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "report,final.txt")
+    ]
+
+
+@pytest.mark.parametrize("command", ["Get-Content \\README.md", "cd src; gc \\README.md"])
+def test_a_drive_rooted_powershell_path_is_not_the_repos_file(command):
+    # From C:\repo, `\README.md` is C:\README.md, outside the project.
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == []
+
+
+def test_a_powershell_read_sent_to_a_file_is_not_a_lookup():
+    assert (
+        lookup_keys(_codex_windows("Get-Content src\\app.py > out.txt"), (Path("C:/repo"),)) == []
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-Content src\\app.py `\r\n  -Tail 5\r\ngc src\\util.py",
+        "Get-Content src\\app.py,\r\n  src\\util.py",
+        "Get-Content src\\app.py |\r\n  Select-Object -First 3\r\ngc src\\util.py",
+    ],
+    ids=["backtick-crlf", "array-crlf", "pipe-crlf"],
+)
+def test_powershell_line_continuations(command):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == [
+        ("read", "src/app.py"),
+        ("read", "src/util.py"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # A native program gets the comma as text: the next line is its own command.
+        ("rg TODO,\nGet-Content src/app.py", [("search", '"TODO," in .'), ("read", "src/app.py")]),
+        # So is an escaped comma in a filename.
+        ("gc a`,\r\ngc src/app.py -Tail 5", [("read", "a,"), ("read", "src/app.py")]),
+    ],
+    ids=["native-argument", "escaped-comma"],
+)
+def test_a_literal_comma_does_not_swallow_the_next_line(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Both globs belong to -Include: neither is a file key.
+        ("gc -Include *.py, *.txt -Path src\\*", [("read", "src/*")]),
+        ("gc -Exclude *.md, *.txt src\\app.py", [("read", "src/app.py")]),
+        # A spaced -Path array is two files.
+        (
+            "gc -Path src\\app.py, src\\util.py -Tail 5",
+            [("read", "src/app.py"), ("read", "src/util.py")],
+        ),
+    ],
+    ids=["include-array", "exclude-array", "path-array"],
+)
+def test_a_spaced_powershell_array_belongs_to_its_parameter(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("Get-Content '-draft.txt', 'notes.txt'", [("read", "-draft.txt"), ("read", "notes.txt")]),
+        ("Get-Content `-draft.txt", [("read", "-draft.txt")]),
+    ],
+    ids=["quoted-array", "escaped-dash"],
+)
+def test_a_quoted_dash_names_a_powershell_file(command, expected):
+    assert lookup_keys(_codex_windows(command), (Path("C:/repo"),)) == expected
