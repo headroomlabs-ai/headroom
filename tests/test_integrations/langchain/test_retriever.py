@@ -175,10 +175,55 @@ class TestHeadroomDocumentCompressorCompress:
 
         result = compressor.compress_documents(documents, "Python programming")
 
-        # The very relevant doc should pass, unrelated might be filtered
-        assert len(result) >= 1
-        # First result should be the relevant one
-        assert "Python" in result[0].page_content
+        # Applies even though both documents fit within max_documents
+        assert result == [documents[0]]
+        assert compressor._last_metrics.documents_before == 2
+        assert compressor._last_metrics.documents_after == 1
+        assert compressor._last_metrics.documents_removed == 1
+        assert len(compressor._last_metrics.relevance_scores) == 1
+
+    @pytest.mark.parametrize("prefer_diverse", [False, True])
+    def test_min_relevance_keeps_order_within_max_documents(self, sample_documents, prefer_diverse):
+        """Filtering a set within max_documents keeps the retriever's order."""
+        from headroom.integrations.langchain.retriever import HeadroomDocumentCompressor
+
+        compressor = HeadroomDocumentCompressor(
+            max_documents=len(sample_documents),
+            min_relevance=0.1,
+            prefer_diverse=prefer_diverse,
+        )
+
+        result = compressor.compress_documents(sample_documents, "Python programming")
+
+        # Only the JavaScript document shares no term with the query
+        assert [doc.metadata["id"] for doc in result] == [1, 2, 3, 4]
+
+    def test_min_relevance_can_remove_every_document(self, sample_documents):
+        """No document is returned when none reaches min_relevance."""
+        from headroom.integrations.langchain.retriever import HeadroomDocumentCompressor
+
+        compressor = HeadroomDocumentCompressor(max_documents=10, min_relevance=0.3)
+
+        result = compressor.compress_documents(sample_documents, "quantum chemistry")
+
+        assert result == []
+        assert compressor.get_compression_stats() == {
+            "documents_before": 5,
+            "documents_after": 0,
+            "documents_removed": 5,
+            "average_relevance": 0.0,
+        }
+
+    def test_zero_min_relevance_keeps_every_document(self, sample_documents):
+        """The default min_relevance returns a small set unchanged, even at score 0."""
+        from headroom.integrations.langchain.retriever import HeadroomDocumentCompressor
+
+        compressor = HeadroomDocumentCompressor(max_documents=10)
+
+        result = compressor.compress_documents(sample_documents, "quantum chemistry")
+
+        assert result == sample_documents
+        assert compressor._last_metrics.relevance_scores == [0.0] * 5
 
     def test_compress_tracks_relevance_scores(self, sample_documents):
         """Compression tracks relevance scores."""
