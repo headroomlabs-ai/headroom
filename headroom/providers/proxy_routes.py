@@ -428,7 +428,7 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
                 request,
                 # Antigravity's non-generateContent calls (fetchAvailableModels,
                 # loadCodeAssist) land here, not in the Gemini handler, so the
-                # daily-sandbox routing has to happen at this seam too (#4957).
+                # daily host routing has to happen at this seam too (#4957).
                 cloudcode_passthrough_target(
                     request.headers.get("user-agent"),
                     _api_target(proxy, "cloudcode"),
