@@ -303,6 +303,9 @@ class MemoryToolStreamFilter:
         self.next_index = index_offset
         self.visible_tool_use = False
         self.stop_reason: str | None = None
+        # The upstream ID of this round's message. The client does not see
+        # the one of a continuation round.
+        self.message_id: str | None = None
         self._tail: list[tuple[str, dict[str, Any] | None, bytes]] = []
 
     @property
@@ -428,6 +431,9 @@ class MemoryToolStreamFilter:
             return frame
 
         if event_name == "message_start":
+            message = payload.get("message")
+            if isinstance(message, dict):
+                self.message_id = message.get("id")
             return frame if self._forward_message_start else None
 
         if event_name in _TAIL_EVENTS:

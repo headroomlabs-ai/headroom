@@ -19,11 +19,13 @@ import codecs
 import copy
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from headroom.copilot_auth import build_copilot_upstream_url
+from headroom.proxy.context_guard import credential_scope_from_headers
 
 _DANGEROUS_TOOL_USE_RE = re.compile(r"(?:^|,)\s*dangerous-tool-use-[^,\s]+", re.IGNORECASE)
 # Members of each known event (and delta type) that reconstruction interprets.
@@ -155,6 +157,96 @@ def preserve_opaque_response_fields(
         if key not in _KNOWN_MESSAGE_FIELDS:
             merged.setdefault(key, copy.deepcopy(value))
     return merged
+
+
+def build_continuation_body(
+    body: dict[str, Any],
+    messages: list[dict[str, Any]],
+    reply: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the request that answers the tool calls of ``reply``.
+
+    ``messages`` is the whole exchange: what ``body`` sent, the assistant turn
+    from ``reply``, and the proxy's answer to it.
+
+    On a message thread the API holds the conversation and lets each reply be
+    continued once, which ``body`` did with the reply it names. So the request
+    continues from ``reply`` and sends only the answer. The API also wants a
+    result for every call it holds, including the client calls the proxy left
+    out of ``messages`` because they had not run. Those get one that says so.
+
+    Any other request sends ``messages`` unchanged. So does a turn hook whose
+    messages do not answer ``reply``: a thread has no request for that.
+    """
+    unchanged = {**body, "messages": messages}
+    thread = body.get("thread")
+    if not isinstance(thread, dict) or thread.get("type") != "continue":
+        return unchanged
+
+    reply_blocks = reply.get("content") or []
+    turn = len(messages) - 1
+    while turn >= 0 and messages[turn].get("role") != "assistant":
+        turn -= 1
+    answer = messages[turn + 1 :]
+    if turn < 0 or not answer or any(b not in reply_blocks for b in messages[turn]["content"]):
+        return unchanged
+
+    first, *rest = answer
+    results = first["content"]
+    if isinstance(results, str):
+        results = [{"type": "text", "text": results}]
+    answered = {block.get("tool_use_id") for block in results}
+    not_run = [
+        {
+            "type": "tool_result",
+            "tool_use_id": block["id"],
+            "content": "Not run. Call this tool again if you still need it.",
+            "is_error": True,
+        }
+        for block in reply_blocks
+        if block.get("type") == "tool_use" and block["id"] not in answered
+    ]
+    return {
+        **body,
+        "thread": {**thread, "previous_message_id": reply["id"]},
+        "messages": [{**first, "content": [*not_run, *results]}, *rest],
+    }
+
+
+class LatestReplies:
+    """The reply a message thread is at when the client knows an older one.
+
+    A streamed reply shows the client its ID before the model calls a tool of
+    the proxy. The proxy answers that call in a follow-up, and the thread goes
+    on from a later reply. The API refuses a request that names the first one.
+
+    Holds two IDs for each such turn, by credential, for the last ``MAX_TURNS``.
+    Without them (after a restart, or in another worker) the client's request
+    is refused, and it sends the whole conversation again.
+    """
+
+    MAX_TURNS = 1000
+
+    def __init__(self) -> None:
+        self._latest: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+    def remember(self, headers: Any, shown_id: str, latest_id: str) -> None:
+        """Note that the thread of the reply ``shown_id`` is at ``latest_id``."""
+        self._latest[credential_scope_from_headers(headers), shown_id] = latest_id
+        if len(self._latest) > self.MAX_TURNS:
+            self._latest.popitem(last=False)
+
+    def apply(self, headers: Any, body: dict[str, Any]) -> bool:
+        """Make ``body`` continue from the latest reply; True if that changed it."""
+        thread = body.get("thread")
+        if not isinstance(thread, dict):
+            return False
+        shown_id = str(thread.get("previous_message_id"))
+        latest_id = self._latest.get((credential_scope_from_headers(headers), shown_id))
+        if latest_id is None:
+            return False
+        body["thread"] = {**thread, "previous_message_id": latest_id}
+        return True
 
 
 def _split_frames(raw: bytes) -> list[bytes]:

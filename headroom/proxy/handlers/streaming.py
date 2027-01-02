@@ -658,6 +658,7 @@ class StreamingMixin:
         falls back to when the store misses.
         """
         from headroom.ccr.tool_injection import CCR_TOOL_NAME
+        from headroom.proxy.anthropic_wire import build_continuation_body
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
 
         try:
@@ -690,6 +691,7 @@ class StreamingMixin:
             return isinstance(block, dict) and block.get("type") in THINKING_BLOCK_TYPES
 
         rounds = 0
+        shown_id = (response or {}).get("id")
         # What the client received across rounds; the prefix tracker must see
         # this, not round one, because it is what the client sends back.
         visible_content: list[Any] = []
@@ -864,7 +866,9 @@ class StreamingMixin:
                 {"role": "assistant", "content": content},
                 {"role": "user", "content": tool_results},
             ]
-            continuation_bytes = json.dumps({**base_body, "messages": messages}).encode("utf-8")
+            continuation_bytes = json.dumps(
+                build_continuation_body(base_body, messages, response)
+            ).encode("utf-8")
             assert self.http_client is not None
             continuation_client = self._select_streaming_client(url)
             continuation_request = continuation_client.build_request(
@@ -914,6 +918,20 @@ class StreamingMixin:
             )
             _add_round_usage(stream_state, round_state["usage"])
             logger.info(f"[{request_id}] Memory: Continuation round {rounds} streamed")
+            if (
+                "thread" in base_body
+                and memory_filter.message_id
+                and not memory_filter.hid_tool_calls
+            ):
+                # Now, not at the end: once its message ends, the client may
+                # send the next request at any time. The ID is the filter's,
+                # because ``response`` is None for a round over the buffer cap.
+                # A reply with a proxy call is left out: a later round answers
+                # the call, or nobody can, as the client never saw it. The old
+                # ID is better then. The API refuses it with
+                # ``thread_already_continued``, and clients answer that with
+                # the whole conversation.
+                self.latest_replies.remember(headers, shown_id, memory_filter.message_id)
 
     def _note_sse_cache_use(
         self, prefix_tracker: Any, usage_state: dict[str, Any], chunk: bytes

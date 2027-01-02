@@ -134,6 +134,7 @@ from headroom.providers.registry import (
     resolve_api_targets,
 )
 from headroom.proxy import runtime_env
+from headroom.proxy.anthropic_wire import LatestReplies
 from headroom.proxy.audit import is_auditable_path, record_admin_action
 from headroom.proxy.auth_mode import (
     CLIENT_UA_MAP,
@@ -1885,6 +1886,9 @@ class HeadroomProxy(
         self._compression_cache_last_seen: dict[str, float] = {}
         self._compression_caches_last_cleanup: float = time.time()
         self._compression_caches_lock = threading.RLock()
+
+        # Message threads that a follow-up moved on inside a client's stream.
+        self.latest_replies = LatestReplies()
 
         # Gateway turn contract: its pending-turn registry (`gateway_turns`) is
         # attached by headroom.proxy.gateway_extension.install, which
