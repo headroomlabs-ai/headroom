@@ -414,7 +414,16 @@ class FileRetrieval:
                 return original
         # Every cut of one result has the same original, so its long path is named once.
         hints = chain([self._hint(path)], repeat(SAME_FILE_HINT))
-        rendered = _MARKER.sub(lambda _: next(hints), compressed)
+
+        def replace(marker: re.Match[str]) -> str:
+            # Keep a bare path apart from the marker's closing `]`, quote or
+            # full stop, which a reader would take as part of the file name.
+            hint = next(hints)
+            following = marker.string[marker.end() : marker.end() + 1]
+            glued = hint.endswith(path.name) and following and not following.isspace()
+            return hint + " " if glued else hint
+
+        rendered = _MARKER.sub(replace, compressed)
         return rendered if len(rendered) < len(original) else original
 
     def responses_output(self, before: Any, after: Any) -> Any:
