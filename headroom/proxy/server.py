@@ -232,6 +232,7 @@ from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
 from headroom.proxy.savings_tracker import LITELLM_AVAILABLE
 from headroom.proxy.semantic_cache import SemanticCache
+from headroom.proxy.session_policy import classify_session, set_current_session
 from headroom.proxy.ssl_context import (
     build_httpx_verify,
     describe_trust_policy,
@@ -4144,6 +4145,7 @@ class WebSocketProjectPrefixMiddleware:
                 name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]
             }
             set_current_project(classify_project(headers) or prefix_project)
+            set_current_session(classify_session(headers))
         await self.app(scope, receive, send)
 
 
@@ -5190,6 +5192,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # requests so telemetry can segment by integration surface. Registered
     # before extension middleware so any extension-level auth/guards run
     # outermost and we don't count requests they reject.
+    def _inbound_metrics_path(path: str) -> str:
+        # Collapse client-supplied session IDs before counting inbound paths so public /stats (proxy_inbound.by_path) never exposes session IDs.
+        if path.startswith("/stats/sessions/"):
+            return "/stats/sessions/{session_id}"
+        return path
+
     @app.middleware("http")
     async def _record_headroom_stack(request, call_next):
         started = time.perf_counter()
@@ -5205,6 +5213,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         query = request.url.query
         headers = dict(request.headers.items())
         set_current_project(classify_project(headers) or prefix_project)
+        set_current_session(classify_session(headers))
         # Non-None only if a live wrap session registered this exact token
         # (workspace_registry.py) -- the caller-supplied x-headroom-cwd
         # header is never itself sufficient authority.
@@ -5231,7 +5240,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             client_port = getattr(client, "port", None)
             client_addr = f"{client_host}:{client_port}" if client_port else str(client_host)
         try:
-            proxy.metrics.record_inbound_request(method=method, path=path)
+            proxy.metrics.record_inbound_request(method=method, path=_inbound_metrics_path(path))
         except Exception:
             logger.debug("record_inbound_request failed", exc_info=True)
         try:
@@ -6985,6 +6994,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         )
         if not include_sensitive:
             payload.pop("projects", None)
+            payload.pop("sessions", None)
             persistence = payload.get("persistence")
             if isinstance(persistence, dict):
                 payload["persistence"] = {**persistence, "error": None}
@@ -7040,6 +7050,34 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             )
 
         return proxy.metrics.savings_tracker.history_response(history_mode=history_mode)
+
+    def _lookup_stats_session(session_id: str):
+        entry = proxy.metrics.savings_tracker.session_response(session_id)
+        if entry is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "session_not_found", "session_id": session_id},
+            )
+        return entry
+
+    @app.get("/stats/sessions", dependencies=[Depends(_require_loopback)])
+    async def stats_session_query(session_id: str):
+        """Query-parameter lookup for session ids containing reserved URL characters."""
+        return _lookup_stats_session(session_id)
+
+    @app.get("/stats/sessions/{session_id:path}", dependencies=[Depends(_require_loopback)])
+    async def stats_session(session_id: str):
+        """Per-session savings row for one harness session id.
+
+        The id is the one the client sent (``x-claude-code-session-id``, else
+        ``x-headroom-session-id``). The row has the same base fields as a
+        per-project row from ``/stats-lifetime`` plus ``savings_percent_basis``.
+        Loopback-only via ``require_loopback``, matching ``/admin`` and
+        ``/debug``: the map keys are client-supplied strings and enumerate an
+        operator's agent runs. Slash-containing ids match the ``:path``
+        converter or ``GET /stats/sessions?session_id=...``.
+        """
+        return _lookup_stats_session(session_id)
 
     @app.get("/transformations/feed", dependencies=[Depends(_require_loopback)])
     async def transformations_feed(limit: int = 20, include_messages: bool = True):

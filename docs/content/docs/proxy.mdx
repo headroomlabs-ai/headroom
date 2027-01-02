@@ -528,6 +528,17 @@ What Headroom saved, in two windows: `since_start` (this process) and `lifetime`
 curl http://localhost:8787/stats/savings
 ```
 
+### `GET /stats/sessions/{session_id}`
+
+Per-session savings for one harness session id, taken from the `x-claude-code-session-id` request header (or the transport-neutral `x-headroom-session-id` fallback across HTTP and WebSocket proxy routes). Same base fields as a per-project row from `/stats-lifetime`, plus `savings_percent` and `savings_percent_basis` (`"estimated"`: locally counted saved tokens against provider-billed `total_input_tokens`). Loopback-only, like `/admin` and `/debug`, returning `404` JSON for an unknown id. Requests without either header are counted globally but never attributed to a session.
+
+```bash
+curl http://localhost:8787/stats/sessions/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
+curl "http://localhost:8787/stats/sessions?session_id=workspace/run"
+```
+
+Session ids containing slashes are supported on both `/stats/sessions/{session_id}` (path converter) and `/stats/sessions?session_id=...` (use the query form for ids with `?`, `#`, or `..` segments).
+
 ### `GET /metrics`
 
 Prometheus-format metrics for monitoring.

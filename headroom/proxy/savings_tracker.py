@@ -15,7 +15,8 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from csv import DictWriter
 from datetime import datetime, timedelta, timezone
 from io import StringIO
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom import paths as _paths
+from headroom.fileperms import open_owner_only
 from headroom.log_safety import WarnOnce, describe_exception, safe_id
 from headroom.offline import pin_litellm_cost_map_local
 from headroom.price_table_generation import complete_prices, generation_cached
@@ -32,6 +34,17 @@ from headroom.proxy.persistent_metrics import (
     PersistentMetricsState,
     bounded_model_key,
 )
+from headroom.proxy.session_policy import sanitize_session_id
+
+# fcntl is Unix-only; on Windows we skip cross-process locking.
+fcntl: Any | None = None
+try:
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+    _HAS_FCNTL = True
+except ImportError:
+    _HAS_FCNTL = False
 
 PROJECT_NAME_MAX_LENGTH = project_name_policy.PROJECT_NAME_MAX_LENGTH
 sanitize_project_name = project_name_policy.sanitize_project_name
@@ -91,6 +104,19 @@ SCHEMA_VERSION = 6
 DEFAULT_MAX_HISTORY_POINTS = 5000
 DEFAULT_MAX_PROJECTS = 50
 DEFAULT_MAX_HISTORY_AGE_DAYS = 365
+# Per-session savings attribution bounds. Sessions (one per harness run, from
+# x-claude-code-session-id / x-headroom-session-id) are an order more numerous
+# than projects, so the map is bounded two ways: a session idle longer than
+# DEFAULT_SESSION_INACTIVITY_HOURS is evicted on the next recorded request (an
+# agent session parked overnight resumes with the same id, so the window must
+# outlive the 60-minute display-session rollover; one idle for a full day is
+# finished), and the map is capped at DEFAULT_MAX_SESSIONS entries by evicting
+# the least recently active, so a client cycling fresh ids cannot grow the
+# persisted state without bound.
+DEFAULT_MAX_SESSIONS = 256
+DEFAULT_SESSION_INACTIVITY_HOURS = 24
+# Retain recently expired sessions in a separate bounded merge base for one extra inactivity window so a sibling worker with buffered activity within 24h can still merge onto them after startup or an untagged save, while all lookup surfaces and persisted ``sessions`` hide expired rows immediately.
+DEFAULT_SESSION_MERGE_BASE_HOURS = DEFAULT_SESSION_INACTIVITY_HOURS * 2
 DEFAULT_MAX_RESPONSE_HISTORY_POINTS = 500
 DEFAULT_DISPLAY_SESSION_INACTIVITY_MINUTES = 60
 # Throttle for the negative-savings warning. The first one is immediate; after
@@ -917,6 +943,599 @@ def _normalize_projects(raw: Any) -> dict[str, dict[str, Any]]:
     return projects
 
 
+def _empty_session_entry() -> dict[str, Any]:
+    # Deliberately extends the project entry's shape (see _empty_project_entry) with an internal first_activity_at field that _session_view does not emit.
+    return {**_empty_project_entry(), "first_activity_at": None}
+
+
+def _normalize_sessions(raw: Any, *, expire_idle: bool = True) -> dict[str, dict[str, Any]]:
+    """Sanitize a persisted per-session map, optionally enforcing bounds at load.
+
+    Idle-expired sessions are dropped when ``expire_idle`` is true (startup
+    load): a proxy that restarts after a day of downtime would otherwise
+    re-carry every stale session until some other session happened to record
+    again. Cross-worker merge callers pass ``expire_idle=False`` so inactivity
+    and capacity limits run after combining disk rows with buffered deltas.
+    Entries with no timestamp (hand-edited or foreign-written state) cannot be
+    proven idle, so they are retained here and during idle sweeps, bounded by
+    the cap below.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    sessions: dict[str, dict[str, Any]] = {}
+    idle_cutoff_iso = _to_utc_iso(_utc_now() - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS))
+    for session_id, entry in raw.items():
+        key = sanitize_session_id(session_id)
+        if key is None or not isinstance(entry, dict):
+            continue
+        normalized = _empty_session_entry()
+        normalized["requests"] = _coerce_int(entry.get("requests"))
+        normalized["tokens_saved"] = _coerce_int(entry.get("tokens_saved"))
+        normalized["compression_savings_usd"] = round(
+            _coerce_signed_float(entry.get("compression_savings_usd")), 6
+        )
+        normalized["total_input_tokens"] = _coerce_int(entry.get("total_input_tokens"))
+        normalized["total_input_cost_usd"] = round(
+            _coerce_float(entry.get("total_input_cost_usd")), 6
+        )
+        last_activity = _parse_timestamp(entry.get("last_activity_at"))
+        normalized["last_activity_at"] = _to_utc_iso(last_activity) if last_activity else None
+        first_activity = _parse_timestamp(entry.get("first_activity_at"))
+        if first_activity is not None and last_activity is not None:
+            normalized["first_activity_at"] = _to_utc_iso(min(first_activity, last_activity))
+        else:
+            normalized["first_activity_at"] = None
+        if (
+            expire_idle
+            and normalized["last_activity_at"] is not None
+            and normalized["last_activity_at"] < idle_cutoff_iso
+        ):
+            continue
+        sessions[key] = normalized
+    if expire_idle and len(sessions) > DEFAULT_MAX_SESSIONS:
+        kept = sorted(
+            sessions.items(),
+            key=lambda item: item[1]["last_activity_at"] or "",
+            reverse=True,
+        )[:DEFAULT_MAX_SESSIONS]
+        sessions = dict(kept)
+    return sessions
+
+
+def _session_view(entry: dict[str, Any]) -> dict[str, Any]:
+    """Build the public response row for one session entry."""
+    tokens_saved = _coerce_int(entry.get("tokens_saved"))
+    total_before = tokens_saved + _coerce_int(entry.get("total_input_tokens"))
+    return {
+        "requests": _coerce_int(entry.get("requests")),
+        "tokens_saved": tokens_saved,
+        "compression_savings_usd": entry.get("compression_savings_usd", 0.0),
+        "total_input_tokens": _coerce_int(entry.get("total_input_tokens")),
+        "total_input_cost_usd": entry.get("total_input_cost_usd", 0.0),
+        "last_activity_at": entry.get("last_activity_at"),
+        "savings_percent": round(
+            (tokens_saved / total_before * 100) if total_before > 0 else 0.0, 2
+        ),
+        # Saved tokens are counted locally but input is provider-billed, so the ratio is approximate.
+        "savings_percent_basis": "estimated",
+    }
+
+
+def _stat_token_from_stat(st: os.stat_result) -> tuple[int, int, int, int]:
+    """Build a change-detection token from an already-fetched stat result."""
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _stat_token(path: Path) -> tuple[int, int, int, int] | None:
+    """Cheap change detector for a persisted savings file."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return _stat_token_from_stat(st)
+
+
+def _prune_idle_sessions(
+    sessions: Mapping[str, dict[str, Any]],
+    *,
+    reference_time: datetime,
+) -> dict[str, dict[str, Any]]:
+    """Drop timestamped sessions idle past DEFAULT_SESSION_INACTIVITY_HOURS; retain undated rows."""
+    idle_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    )
+    return {
+        key: dict(entry)
+        for key, entry in sessions.items()
+        if entry.get("last_activity_at") is None or entry["last_activity_at"] >= idle_cutoff_iso
+    }
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize cross-process read-merge-write cycles on POSIX."""
+    if not _HAS_FCNTL or fcntl is None:
+        yield
+        return
+    with open_owner_only(lock_path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _combine_session_entries(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Sum two contiguous session entries while preserving activity bounds."""
+    entry = _empty_session_entry()
+    entry["requests"] = _coerce_int(left.get("requests")) + _coerce_int(right.get("requests"))
+    entry["tokens_saved"] = _coerce_int(left.get("tokens_saved")) + _coerce_int(
+        right.get("tokens_saved")
+    )
+    entry["compression_savings_usd"] = round(
+        _coerce_signed_float(left.get("compression_savings_usd"))
+        + _coerce_signed_float(right.get("compression_savings_usd")),
+        6,
+    )
+    entry["total_input_tokens"] = _coerce_int(left.get("total_input_tokens")) + _coerce_int(
+        right.get("total_input_tokens")
+    )
+    entry["total_input_cost_usd"] = round(
+        _coerce_float(left.get("total_input_cost_usd"))
+        + _coerce_float(right.get("total_input_cost_usd")),
+        6,
+    )
+    left_first = left.get("first_activity_at") or left.get("last_activity_at")
+    right_first = right.get("first_activity_at") or right.get("last_activity_at")
+    if left_first is not None and right_first is not None:
+        entry["first_activity_at"] = min(left_first, right_first)
+    else:
+        entry["first_activity_at"] = left_first or right_first
+    left_last = left.get("last_activity_at")
+    right_last = right.get("last_activity_at")
+    if left_last is not None and right_last is not None:
+        entry["last_activity_at"] = max(left_last, right_last)
+    else:
+        entry["last_activity_at"] = left_last or right_last
+    return entry
+
+
+def _delta_to_session_entry(delta: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a clean session row from a pending delta without internal metadata."""
+    delta_last = delta.get("last_activity_at")
+    entry = _empty_session_entry()
+    entry["requests"] = _coerce_int(delta.get("requests"))
+    entry["tokens_saved"] = _coerce_int(delta.get("tokens_saved"))
+    entry["compression_savings_usd"] = round(
+        _coerce_signed_float(delta.get("compression_savings_usd")), 6
+    )
+    entry["total_input_tokens"] = _coerce_int(delta.get("total_input_tokens"))
+    entry["total_input_cost_usd"] = round(_coerce_float(delta.get("total_input_cost_usd")), 6)
+    entry["first_activity_at"] = delta.get("first_activity_at") or delta_last
+    entry["last_activity_at"] = delta_last
+    return entry
+
+
+def _update_base_snapshot(
+    delta: dict[str, Any],
+    candidate: Mapping[str, Any],
+) -> None:
+    """Record or refresh a delta's contiguous persisted base without discarding a pre-prune snapshot."""
+    cand_requests = _coerce_int(candidate.get("requests"))
+    if cand_requests <= 0:
+        return
+    existing = delta.get("base_snapshot")
+    if isinstance(existing, Mapping):
+        existing_last_dt = _parse_timestamp(existing.get("last_activity_at"))
+        candidate_first_dt = _parse_timestamp(candidate.get("first_activity_at"))
+        if (
+            existing_last_dt is not None
+            and candidate_first_dt is not None
+            and candidate_first_dt - existing_last_dt
+            > timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+        ):
+            return
+        if (cand_requests, candidate.get("last_activity_at") or "") < (
+            _coerce_int(existing.get("requests")),
+            existing.get("last_activity_at") or "",
+        ):
+            return
+    delta["base_snapshot"] = dict(candidate)
+
+
+def _collect_expired_merge_base(
+    *maps: Mapping[str, dict[str, Any]],
+    idle_cutoff_iso: str,
+    merge_cutoff_iso: str,
+) -> dict[str, dict[str, Any]]:
+    """Collect expired candidate rows in [merge_cutoff_iso, idle_cutoff_iso), keeping the most complete per key."""
+    combined: dict[str, dict[str, Any]] = {}
+    for mapping in maps:
+        if not isinstance(mapping, Mapping):
+            continue
+        for key, entry in mapping.items():
+            last_activity = entry.get("last_activity_at")
+            requests = _coerce_int(entry.get("requests"))
+            if (
+                not isinstance(last_activity, str)
+                or requests <= 0
+                or not (merge_cutoff_iso <= last_activity < idle_cutoff_iso)
+            ):
+                continue
+            existing = combined.get(key)
+            if existing is None or (requests, last_activity) > (
+                _coerce_int(existing.get("requests")),
+                existing.get("last_activity_at") or "",
+            ):
+                combined[key] = dict(entry)
+    return combined
+
+
+def _apply_expired_deltas_to_merge_state(
+    merged_sessions: dict[str, dict[str, Any]],
+    seed_merge_base: dict[str, dict[str, Any]],
+    expired_deltas: Mapping[str, Mapping[str, Any]],
+    *,
+    idle_cutoff_iso: str,
+    merge_cutoff_iso: str,
+    window: timedelta,
+) -> None:
+    """Fold unsaved expired local deltas into contiguous active rows or the expired merge base."""
+    for key, raw_delta in expired_deltas.items():
+        entry = _delta_to_session_entry(raw_delta)
+        exp_last = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) <= 0
+            or not isinstance(exp_last, str)
+            or not (merge_cutoff_iso <= exp_last < idle_cutoff_iso)
+        ):
+            continue
+        exp_first_dt = _parse_timestamp(entry.get("first_activity_at") or exp_last)
+        exp_last_dt = _parse_timestamp(exp_last)
+        if exp_first_dt is None or exp_last_dt is None:
+            continue
+        active = merged_sessions.get(key)
+        if active is not None:
+            active_last = active.get("last_activity_at")
+            if active_last is None:
+                continue
+            active_last_dt = _parse_timestamp(active_last)
+            raw_active_first_dt = _parse_timestamp(active.get("first_activity_at"))
+            active_first_dt = raw_active_first_dt or active_last_dt
+            if (
+                active_first_dt is not None
+                and active_last_dt is not None
+                and not (active_first_dt - exp_last_dt > window)
+                and not (exp_first_dt - active_last_dt > window)
+            ):
+                combined = _combine_session_entries(active, entry)
+                existing_mb = seed_merge_base.get(key)
+                if (
+                    isinstance(existing_mb, Mapping)
+                    and raw_active_first_dt is not None
+                    and _coerce_int(existing_mb.get("requests")) > 0
+                ):
+                    mb_last_dt = _parse_timestamp(existing_mb.get("last_activity_at"))
+                    if (
+                        mb_last_dt is not None
+                        and raw_active_first_dt - mb_last_dt > window
+                        and (exp_first_dt <= mb_last_dt or exp_first_dt - mb_last_dt <= window)
+                    ):
+                        combined = _combine_session_entries(existing_mb, combined)
+                        seed_merge_base.pop(key, None)
+                merged_sessions[key] = combined
+                continue
+        existing_mb = seed_merge_base.get(key)
+        if existing_mb is None:
+            seed_merge_base[key] = entry
+            continue
+        mb_last_dt = _parse_timestamp(existing_mb.get("last_activity_at"))
+        mb_first_dt = _parse_timestamp(existing_mb.get("first_activity_at")) or mb_last_dt
+        if mb_first_dt is None or mb_last_dt is None:
+            seed_merge_base[key] = entry
+        elif not (exp_first_dt - mb_last_dt > window) and not (mb_first_dt - exp_last_dt > window):
+            seed_merge_base[key] = _combine_session_entries(existing_mb, entry)
+        elif exp_last_dt > mb_last_dt:
+            seed_merge_base[key] = entry
+
+
+def _partition_sessions_for_persistence(
+    sessions: Mapping[str, dict[str, Any]],
+    existing_merge_base: Mapping[str, dict[str, Any]],
+    *,
+    reference_time: datetime,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Split sessions into active persisted rows and a bounded expired merge base."""
+    idle_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    )
+    merge_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+    )
+    window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    active: dict[str, dict[str, Any]] = {}
+    merge_base: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_merge_base, Mapping):
+        for key, entry in existing_merge_base.items():
+            last_activity = entry.get("last_activity_at")
+            if (
+                isinstance(last_activity, str)
+                and _coerce_int(entry.get("requests")) > 0
+                and merge_cutoff_iso <= last_activity < idle_cutoff_iso
+            ):
+                merge_base[key] = dict(entry)
+    for key, entry in sessions.items():
+        last_activity = entry.get("last_activity_at")
+        if last_activity is None or last_activity >= idle_cutoff_iso:
+            active[key] = dict(entry)
+        elif (
+            isinstance(last_activity, str)
+            and _coerce_int(entry.get("requests")) > 0
+            and last_activity >= merge_cutoff_iso
+        ):
+            existing = merge_base.get(key)
+            if existing is None or (_coerce_int(entry.get("requests")), last_activity) > (
+                _coerce_int(existing.get("requests")),
+                existing.get("last_activity_at") or "",
+            ):
+                merge_base[key] = dict(entry)
+    for key in list(merge_base):
+        if key not in active:
+            continue
+        active_first_dt = _parse_timestamp(active[key].get("first_activity_at"))
+        mb_last_dt = _parse_timestamp(merge_base[key].get("last_activity_at"))
+        if not (
+            active_first_dt is not None
+            and mb_last_dt is not None
+            and active_first_dt - mb_last_dt > window
+        ):
+            del merge_base[key]
+    if len(active) > DEFAULT_MAX_SESSIONS:
+        active = dict(
+            sorted(
+                active.items(),
+                key=lambda item: item[1]["last_activity_at"] or "",
+                reverse=True,
+            )[:DEFAULT_MAX_SESSIONS]
+        )
+    if len(merge_base) > DEFAULT_MAX_SESSIONS:
+        merge_base = dict(
+            sorted(
+                merge_base.items(),
+                key=lambda item: item[1]["last_activity_at"] or "",
+                reverse=True,
+            )[:DEFAULT_MAX_SESSIONS]
+        )
+    return active, merge_base
+
+
+def _select_contiguous_merge_base(
+    delta: Mapping[str, Any],
+    disk_mb: Mapping[str, Any] | None,
+    *,
+    merge_cutoff_iso: str,
+    window: timedelta,
+    active_base: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the contiguous merge base from disk or in-memory delta snapshot."""
+    active_first_dt: datetime | None = None
+    if active_base is not None:
+        active_first_dt = _parse_timestamp(active_base.get("first_activity_at"))
+        if active_first_dt is None:
+            return None
+    delta_first_dt = _parse_timestamp(
+        delta.get("first_activity_at") or delta.get("last_activity_at")
+    )
+
+    def _is_eligible(candidate: Mapping[str, Any]) -> bool:
+        if _coerce_int(candidate.get("requests")) <= 0:
+            return False
+        cand_last_dt = _parse_timestamp(candidate.get("last_activity_at"))
+        if active_first_dt is not None and (
+            cand_last_dt is None or active_first_dt - cand_last_dt <= window
+        ):
+            return False
+        return (
+            cand_last_dt is None
+            or delta_first_dt is None
+            or delta_first_dt <= cand_last_dt
+            or delta_first_dt - cand_last_dt <= window
+        )
+
+    valid_disk: dict[str, Any] | None = None
+    if (
+        isinstance(disk_mb, Mapping)
+        and isinstance(disk_mb.get("last_activity_at"), str)
+        and disk_mb["last_activity_at"] >= merge_cutoff_iso
+        and _is_eligible(disk_mb)
+    ):
+        valid_disk = dict(disk_mb)
+    raw_delta_mb = delta.get("base_snapshot")
+    valid_delta = (
+        dict(raw_delta_mb)
+        if isinstance(raw_delta_mb, Mapping) and _is_eligible(raw_delta_mb)
+        else None
+    )
+    if valid_disk is None:
+        return valid_delta
+    if valid_delta is None:
+        return valid_disk
+    disk_first_dt = _parse_timestamp(valid_disk.get("first_activity_at"))
+    delta_last_dt = _parse_timestamp(valid_delta.get("last_activity_at"))
+    if (
+        disk_first_dt is not None
+        and delta_last_dt is not None
+        and disk_first_dt - delta_last_dt > window
+    ):
+        return _combine_session_entries(valid_delta, valid_disk)
+    delta_first_cand_dt = _parse_timestamp(valid_delta.get("first_activity_at"))
+    disk_last_dt = _parse_timestamp(valid_disk.get("last_activity_at"))
+    if (
+        delta_first_cand_dt is not None
+        and disk_last_dt is not None
+        and delta_first_cand_dt - disk_last_dt > window
+    ):
+        return _combine_session_entries(valid_disk, valid_delta)
+    disk_key = (_coerce_int(valid_disk.get("requests")), valid_disk.get("last_activity_at") or "")
+    delta_key = (
+        _coerce_int(valid_delta.get("requests")),
+        valid_delta.get("last_activity_at") or "",
+    )
+    return valid_disk if disk_key >= delta_key else valid_delta
+
+
+def _merge_session_deltas(
+    base_sessions: Mapping[str, dict[str, Any]],
+    deltas: Mapping[str, dict[str, Any]],
+    *,
+    reference_time: datetime,
+    base_merge_base: Mapping[str, dict[str, Any]] | None = None,
+    unmerged_expired_out: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Overlay unsaved per-session deltas onto a normalized disk snapshot."""
+    idle_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    )
+    merge_cutoff_iso = _to_utc_iso(
+        reference_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+
+    def _record_unmerged_expired(key_name: str, dropped_delta: Mapping[str, Any]) -> None:
+        if unmerged_expired_out is None:
+            return
+        entry = _delta_to_session_entry(dropped_delta)
+        last_ts = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) > 0
+            and isinstance(last_ts, str)
+            and merge_cutoff_iso <= last_ts < idle_cutoff_iso
+        ):
+            unmerged_expired_out[key_name] = entry
+
+    for key in dict.fromkeys([*base_sessions.keys(), *deltas.keys()]):
+        base = base_sessions.get(key)
+        delta = deltas.get(key)
+        if base is not None and delta is not None:
+            base_last = base.get("last_activity_at")
+            delta_last = delta.get("last_activity_at")
+            combined_last = (
+                max(base_last, delta_last)
+                if base_last is not None and delta_last is not None
+                else (base_last if base_last is not None else delta_last)
+            )
+            if combined_last is not None and combined_last < idle_cutoff_iso:
+                if base_last is not None:
+                    base = None
+                _record_unmerged_expired(key, delta)
+                delta = None
+            else:
+                base_last_dt = _parse_timestamp(base_last)
+                base_first_dt = _parse_timestamp(base.get("first_activity_at")) or base_last_dt
+                if (
+                    base_first_dt is not None
+                    and base_last_dt is not None
+                    and base_first_dt > base_last_dt
+                ):
+                    base_first_dt = base_last_dt
+                delta_first_dt = _parse_timestamp(delta.get("first_activity_at") or delta_last)
+                delta_last_dt = _parse_timestamp(delta_last)
+                delta_bridged_dt = _parse_timestamp(delta.get("bridged_activity_at"))
+                delta_bridge_end_dt = (
+                    max(delta_last_dt, delta_bridged_dt)
+                    if delta_last_dt is not None and delta_bridged_dt is not None
+                    else (delta_last_dt or delta_bridged_dt)
+                )
+                if (
+                    base_last_dt is not None
+                    and delta_first_dt is not None
+                    and base_last_dt < delta_first_dt
+                ):
+                    if delta_first_dt - base_last_dt > window:
+                        base = None
+                elif (
+                    base_first_dt is not None
+                    and delta_bridge_end_dt is not None
+                    and delta_bridge_end_dt < base_first_dt
+                ) and base_first_dt - delta_bridge_end_dt > window:
+                    _record_unmerged_expired(key, delta)
+                    delta = None
+        if base is not None and delta is not None:
+            combined = _combine_session_entries(base, delta)
+            saved_base = _select_contiguous_merge_base(
+                delta,
+                base_merge_base.get(key) if base_merge_base is not None else None,
+                merge_cutoff_iso=merge_cutoff_iso,
+                window=window,
+                active_base=base,
+            )
+            if saved_base is not None:
+                combined = _combine_session_entries(saved_base, combined)
+            merged[key] = combined
+        elif base is not None:
+            last_activity = base.get("last_activity_at")
+            if last_activity is None or last_activity >= idle_cutoff_iso:
+                merged[key] = dict(base)
+        elif delta is not None:
+            delta_last = delta.get("last_activity_at")
+            if delta_last is not None and delta_last < idle_cutoff_iso:
+                _record_unmerged_expired(key, delta)
+                continue
+            saved_base = _select_contiguous_merge_base(
+                delta,
+                base_merge_base.get(key) if base_merge_base is not None else None,
+                merge_cutoff_iso=merge_cutoff_iso,
+                window=window,
+            )
+            if saved_base is not None:
+                merged[key] = _combine_session_entries(saved_base, delta)
+                continue
+            merged[key] = _delta_to_session_entry(delta)
+    if len(merged) > DEFAULT_MAX_SESSIONS:
+        kept = sorted(
+            merged.items(),
+            key=lambda item: item[1]["last_activity_at"] or "",
+            reverse=True,
+        )[:DEFAULT_MAX_SESSIONS]
+        merged = dict(kept)
+    return merged
+
+
+def _validated_bridge_timestamp(
+    delta: Mapping[str, Any],
+    disk_row: Mapping[str, Any] | None,
+    *,
+    idle_cutoff_iso: str,
+) -> str | None:
+    """Return the sibling's active timestamp when it bridges a stale delta, else None."""
+    if not isinstance(disk_row, Mapping):
+        return None
+    disk_last = disk_row.get("last_activity_at")
+    if not isinstance(disk_last, str) or disk_last < idle_cutoff_iso:
+        return None
+    disk_last_dt = _parse_timestamp(disk_last)
+    delta_last_dt = _parse_timestamp(delta.get("last_activity_at"))
+    if disk_last_dt is None or delta_last_dt is None or delta_last_dt > disk_last_dt:
+        return None
+    disk_first_dt = _parse_timestamp(disk_row.get("first_activity_at")) or disk_last_dt
+    if disk_first_dt > disk_last_dt:
+        disk_first_dt = disk_last_dt
+    bridged_dt = _parse_timestamp(delta.get("bridged_activity_at"))
+    anchor_dt = (
+        max(delta_last_dt, bridged_dt)
+        if bridged_dt is not None and bridged_dt <= disk_last_dt
+        else delta_last_dt
+    )
+    window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+    if anchor_dt >= disk_first_dt or (disk_first_dt - anchor_dt) <= window:
+        return disk_last
+    return None
+
+
 def _normalize_by_model(raw: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(raw, dict):
         return {}
@@ -1046,7 +1665,20 @@ class SavingsTracker:
         self._persistence_healthy = True
         self._persistence_error: str | None = None
         self._needs_schema_save = False
-        self._state = self._load_state()
+        self._pending_session_deltas: dict[str, dict[str, Any]] = {}
+        self._pending_expired_deltas: dict[str, dict[str, Any]] = {}
+        self._last_disk_stat: tuple[int, int, int, int] | None = None
+        self._disk_sessions_cache: (
+            tuple[
+                tuple[int, int, int, int],
+                dict[str, dict[str, Any]],
+                dict[str, dict[str, Any]],
+            ]
+            | None
+        ) = None
+        self._state, loaded_stat = self._load_state()
+        if not self._stateless:
+            self._last_disk_stat = loaded_stat
         self._persistent_metrics = PersistentMetricsState(self._state.pop("lifetime_metrics", None))
         if self._needs_schema_save and not self._stateless:
             with self._lock:
@@ -1197,6 +1829,11 @@ class SavingsTracker:
         provider: str | None = None,
         agent: str | None = None,
         project: str | None = None,
+        # Harness session id (x-claude-code-session-id / x-headroom-session-id)
+        # for per-session attribution. Named ``session_id`` because ``session``
+        # is the display-session local below. Unattributed traffic (``None``)
+        # skips the per-session map exactly like it skips the per-project one.
+        session_id: str | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
         uncached_input_tokens: int = 0,
@@ -1484,6 +2121,16 @@ class SavingsTracker:
                 input_cost_usd_delta=delta_input_cost_usd,
             )
 
+            self._record_session_locked(
+                session_id,
+                timestamp_dt=timestamp_dt,
+                requests_delta=n,
+                tokens_saved_delta=delta_tokens_saved + delta_tool_tokens_saved,
+                savings_usd_delta=delta_savings_usd,
+                input_tokens_delta=delta_input_tokens,
+                input_cost_usd_delta=delta_input_cost_usd,
+            )
+
             # In --mode cache, headroom's own compression (tokens_saved) is
             # near-always 0 by design — the frozen prefix is byte-replayed,
             # not lossy-compressed, to keep Bedrock's prompt cache warm. Gating
@@ -1670,6 +2317,312 @@ class SavingsTracker:
             )
             del projects[evict]
 
+    def _archive_pending_expired_delta_locked(
+        self,
+        key: str,
+        delta: Mapping[str, Any],
+        *,
+        merge_cutoff_iso: str,
+    ) -> None:
+        """Retain an unsaved expired local delta in memory until the next durable merge."""
+        entry = _delta_to_session_entry(delta)
+        last_ts = entry.get("last_activity_at")
+        if (
+            _coerce_int(entry.get("requests")) <= 0
+            or not isinstance(last_ts, str)
+            or last_ts < merge_cutoff_iso
+        ):
+            return
+        prev = self._pending_expired_deltas.get(key)
+        if prev is None:
+            self._pending_expired_deltas[key] = entry
+            return
+        prev_first_dt = _parse_timestamp(
+            prev.get("first_activity_at") or prev.get("last_activity_at")
+        )
+        prev_last_dt = _parse_timestamp(prev.get("last_activity_at"))
+        entry_first_dt = _parse_timestamp(entry.get("first_activity_at") or last_ts)
+        entry_last_dt = _parse_timestamp(last_ts)
+        window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+        if (
+            prev_first_dt is not None
+            and prev_last_dt is not None
+            and entry_first_dt is not None
+            and entry_last_dt is not None
+            and not (entry_first_dt - prev_last_dt > window)
+            and not (prev_first_dt - entry_last_dt > window)
+        ):
+            self._pending_expired_deltas[key] = _combine_session_entries(prev, entry)
+        elif last_ts > (prev.get("last_activity_at") or ""):
+            self._pending_expired_deltas[key] = entry
+
+    def _prune_pending_expired_deltas_locked(self, *, merge_cutoff_iso: str) -> None:
+        """Bound in-memory expired deltas by age and session cardinality."""
+        kept = {
+            key: entry
+            for key, entry in self._pending_expired_deltas.items()
+            if isinstance(entry.get("last_activity_at"), str)
+            and entry["last_activity_at"] >= merge_cutoff_iso
+        }
+        if len(kept) > DEFAULT_MAX_SESSIONS:
+            kept = dict(
+                sorted(
+                    kept.items(),
+                    key=lambda item: item[1]["last_activity_at"] or "",
+                    reverse=True,
+                )[:DEFAULT_MAX_SESSIONS]
+            )
+        self._pending_expired_deltas = kept
+
+    def _record_session_locked(
+        self,
+        session_id: str | None,
+        *,
+        timestamp_dt: datetime,
+        requests_delta: int = 0,
+        tokens_saved_delta: int = 0,
+        savings_usd_delta: float = 0.0,
+        input_tokens_delta: int = 0,
+        input_cost_usd_delta: float = 0.0,
+    ) -> None:
+        """Accumulate per-session savings. Caller must hold ``self._lock``.
+
+        Mirrors ``_record_project_locked`` on the same record path so global,
+        per-project and per-session numbers cannot drift apart. Unattributed
+        traffic (``session_id`` missing or unusable) is skipped. The map is
+        bounded two ways; see DEFAULT_MAX_SESSIONS and
+        DEFAULT_SESSION_INACTIVITY_HOURS at module scope.
+        """
+        key = sanitize_session_id(session_id)
+        if key is None:
+            return
+        sessions: dict[str, dict[str, Any]] = self._state.setdefault("sessions", {})
+        # Idle sweep against the incoming record's timestamp (matching
+        # _trim_history_locked), never the wall clock. Entries without a
+        # timestamp cannot be proven idle, so they stay until stamped or
+        # evicted by the recency cap, matching _normalize_sessions.
+        idle_cutoff_iso = _to_utc_iso(
+            timestamp_dt - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+        )
+        merge_cutoff_iso = _to_utc_iso(
+            timestamp_dt - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+        )
+        pre_sweep_raw = sessions.get(key)
+        pre_sweep_entry = dict(pre_sweep_raw) if isinstance(pre_sweep_raw, dict) else None
+        bridged_keys: set[str] = set()
+        disk_stat: tuple[int, int, int, int] | None = None
+        disk_sessions: dict[str, dict[str, Any]] | None = None
+        disk_merge_base: dict[str, dict[str, Any]] | None = None
+        if not self._stateless:
+            stale_pending_keys = [
+                existing_key
+                for existing_key, delta in self._pending_session_deltas.items()
+                if delta.get("last_activity_at") is not None
+                and delta["last_activity_at"] < idle_cutoff_iso
+            ]
+            if stale_pending_keys:
+                disk_stat = _stat_token(self._path)
+                if disk_stat is not None and disk_stat != self._last_disk_stat:
+                    disk_data = self._read_disk_sessions_locked(disk_stat)
+                    if disk_data is None:
+                        # Unreadable sibling snapshot: defer pruning until the next read or flush.
+                        bridged_keys.update(stale_pending_keys)
+                    else:
+                        disk_sessions, disk_merge_base = disk_data
+                        for existing_key in stale_pending_keys:
+                            delta = self._pending_session_deltas[existing_key]
+                            disk_row = disk_sessions.get(existing_key)
+                            bridged_ts = _validated_bridge_timestamp(
+                                delta,
+                                disk_row,
+                                idle_cutoff_iso=idle_cutoff_iso,
+                            )
+                            if bridged_ts is not None:
+                                prev_bridged = delta.get("bridged_activity_at")
+                                if prev_bridged is None or bridged_ts > prev_bridged:
+                                    delta["bridged_activity_at"] = bridged_ts
+                                if isinstance(disk_row, dict):
+                                    _update_base_snapshot(delta, disk_row)
+                                bridged_keys.add(existing_key)
+                            else:
+                                stale_delta = self._pending_session_deltas.pop(existing_key)
+                                self._archive_pending_expired_delta_locked(
+                                    existing_key,
+                                    stale_delta,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                )
+                else:
+                    for existing_key in stale_pending_keys:
+                        stale_delta = self._pending_session_deltas.pop(existing_key)
+                        self._archive_pending_expired_delta_locked(
+                            existing_key,
+                            stale_delta,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                        )
+            if self._pending_expired_deltas:
+                self._prune_pending_expired_deltas_locked(merge_cutoff_iso=merge_cutoff_iso)
+        idle_keys = [
+            existing_key
+            for existing_key, entry in sessions.items()
+            if existing_key not in bridged_keys
+            and entry["last_activity_at"] is not None
+            and entry["last_activity_at"] < idle_cutoff_iso
+        ]
+        if not self._stateless and idle_keys and disk_stat is None:
+            disk_stat = _stat_token(self._path)
+        for idle_key in idle_keys:
+            expired = sessions.pop(idle_key)
+            if (
+                not self._stateless
+                and disk_stat == self._last_disk_stat
+                and _coerce_int(expired.get("requests")) > 0
+                and expired["last_activity_at"] >= merge_cutoff_iso
+            ):
+                merge_base = self._state.setdefault("session_merge_base", {})
+                existing_mb = merge_base.get(idle_key)
+                if existing_mb is None or (
+                    _coerce_int(expired.get("requests")),
+                    expired["last_activity_at"],
+                ) > (
+                    _coerce_int(existing_mb.get("requests")),
+                    existing_mb.get("last_activity_at") or "",
+                ):
+                    merge_base[idle_key] = dict(expired)
+        if not self._stateless:
+            merge_base = self._state.get("session_merge_base")
+            if isinstance(merge_base, dict) and merge_base:
+                kept_mb = {
+                    mb_key: mb_entry
+                    for mb_key, mb_entry in merge_base.items()
+                    if isinstance(mb_entry.get("last_activity_at"), str)
+                    and mb_entry["last_activity_at"] >= merge_cutoff_iso
+                }
+                if len(kept_mb) > DEFAULT_MAX_SESSIONS:
+                    kept_mb = dict(
+                        sorted(
+                            kept_mb.items(),
+                            key=lambda item: item[1]["last_activity_at"] or "",
+                            reverse=True,
+                        )[:DEFAULT_MAX_SESSIONS]
+                    )
+                self._state["session_merge_base"] = kept_mb
+        is_new = key not in sessions or sessions[key]["requests"] == 0
+        entry = sessions.setdefault(key, _empty_session_entry())
+        entry["requests"] += max(requests_delta, 0)
+        entry["tokens_saved"] += max(tokens_saved_delta, 0)
+        entry["compression_savings_usd"] = round(
+            entry["compression_savings_usd"] + savings_usd_delta, 6
+        )
+        entry["total_input_tokens"] += max(input_tokens_delta, 0)
+        entry["total_input_cost_usd"] = round(
+            entry["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
+        )
+        iso_ts = _to_utc_iso(timestamp_dt)
+        prev_first_entry = entry.get("first_activity_at")
+        if is_new or prev_first_entry is None or iso_ts < prev_first_entry:
+            entry["first_activity_at"] = iso_ts
+        prev_last_entry = entry.get("last_activity_at")
+        if is_new or prev_last_entry is None or iso_ts > prev_last_entry:
+            entry["last_activity_at"] = iso_ts
+        if not self._stateless:
+            pending = self._pending_session_deltas.get(key)
+            prior_saved: dict[str, Any] | None = None
+            if disk_stat is None:
+                disk_stat = _stat_token(self._path)
+            if disk_stat is not None:
+                if disk_stat != self._last_disk_stat:
+                    if disk_sessions is None:
+                        disk_data = self._read_disk_sessions_locked(disk_stat)
+                        if disk_data is not None:
+                            disk_sessions, disk_merge_base = disk_data
+                    if disk_sessions is not None:
+                        prior_saved = disk_sessions.get(key) or (
+                            disk_merge_base.get(key) if disk_merge_base is not None else None
+                        )
+                    elif pending is None:
+                        prior_saved = pre_sweep_entry or self._state.get(
+                            "session_merge_base", {}
+                        ).get(key)
+                elif pending is None:
+                    prior_saved = pre_sweep_entry or self._state.get("session_merge_base", {}).get(
+                        key
+                    )
+            if pending is None:
+                new_pending: dict[str, Any] = {
+                    "requests": max(requests_delta, 0),
+                    "tokens_saved": max(tokens_saved_delta, 0),
+                    "compression_savings_usd": round(savings_usd_delta, 6),
+                    "total_input_tokens": max(input_tokens_delta, 0),
+                    "total_input_cost_usd": round(max(input_cost_usd_delta, 0.0), 6),
+                    "first_activity_at": iso_ts,
+                    "last_activity_at": iso_ts,
+                }
+                if prior_saved is not None:
+                    prior_last = prior_saved.get("last_activity_at")
+                    if prior_last is None or prior_last >= idle_cutoff_iso:
+                        _update_base_snapshot(new_pending, prior_saved)
+                self._pending_session_deltas[key] = new_pending
+            else:
+                pending["requests"] += max(requests_delta, 0)
+                pending["tokens_saved"] += max(tokens_saved_delta, 0)
+                pending["compression_savings_usd"] = round(
+                    pending["compression_savings_usd"] + savings_usd_delta, 6
+                )
+                pending["total_input_tokens"] += max(input_tokens_delta, 0)
+                pending["total_input_cost_usd"] = round(
+                    pending["total_input_cost_usd"] + max(input_cost_usd_delta, 0.0), 6
+                )
+                prev_first = pending.get("first_activity_at")
+                if prev_first is None or iso_ts < prev_first:
+                    pending["first_activity_at"] = iso_ts
+                prev_ts = pending.get("last_activity_at")
+                if prev_ts is None or iso_ts > prev_ts:
+                    pending["last_activity_at"] = iso_ts
+                if disk_merge_base is not None:
+                    disk_mb_row = disk_merge_base.get(key)
+                    if isinstance(disk_mb_row, Mapping):
+                        pending_first_dt = _parse_timestamp(pending.get("first_activity_at"))
+                        mb_last_dt = _parse_timestamp(disk_mb_row.get("last_activity_at"))
+                        if (
+                            pending_first_dt is None
+                            or mb_last_dt is None
+                            or pending_first_dt <= mb_last_dt
+                            or pending_first_dt - mb_last_dt
+                            <= timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                        ):
+                            _update_base_snapshot(pending, disk_mb_row)
+                if prior_saved is not None:
+                    prior_last = prior_saved.get("last_activity_at")
+                    if (
+                        prior_last is None
+                        or prior_last >= idle_cutoff_iso
+                        or _validated_bridge_timestamp(
+                            pending, prior_saved, idle_cutoff_iso=idle_cutoff_iso
+                        )
+                        is not None
+                    ):
+                        _update_base_snapshot(pending, prior_saved)
+        while len(sessions) > DEFAULT_MAX_SESSIONS:
+            # Evict the least recently active session (unstamped entries sort oldest so they remain bounded by the cap).
+            evict = min(
+                (other for other in sessions if other != key),
+                key=lambda other: sessions[other]["last_activity_at"] or "",
+            )
+            del sessions[evict]
+        if not self._stateless:
+            while len(self._pending_session_deltas) > DEFAULT_MAX_SESSIONS:
+                # Prefer evicting deltas already dropped from sessions so pending state stays bounded and aligned across deferred or failed saves.
+                evict_pending = min(
+                    (other for other in self._pending_session_deltas if other != key),
+                    key=lambda other: (
+                        other in sessions,
+                        self._pending_session_deltas[other].get("bridged_activity_at")
+                        or self._pending_session_deltas[other].get("last_activity_at")
+                        or "",
+                    ),
+                )
+                del self._pending_session_deltas[evict_pending]
+
     def _record_by_model_locked(
         self,
         model: str,
@@ -1718,6 +2671,106 @@ class SavingsTracker:
             )
             result[name] = view
         return result
+
+    def _read_disk_sessions_locked(
+        self,
+        current_stat: tuple[int, int, int, int],
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None:
+        """Read and cache normalized disk sessions and merge base for a newer file stat token."""
+        if self._disk_sessions_cache is not None and self._disk_sessions_cache[0] == current_stat:
+            return self._disk_sessions_cache[1], self._disk_sessions_cache[2]
+        try:
+            with open(self._path, encoding="utf-8") as handle:
+                loaded_stat = _stat_token_from_stat(os.fstat(handle.fileno()))
+                disk_raw = json.load(handle)
+            if not isinstance(disk_raw, dict):
+                return None
+            disk_sessions = _normalize_sessions(disk_raw.get("sessions"), expire_idle=False)
+            disk_merge_base = _normalize_sessions(
+                disk_raw.get("session_merge_base"), expire_idle=False
+            )
+        except (OSError, json.JSONDecodeError):
+            return None
+        self._disk_sessions_cache = (loaded_stat, disk_sessions, disk_merge_base)
+        return disk_sessions, disk_merge_base
+
+    def _effective_sessions_locked(self) -> dict[str, dict[str, Any]]:
+        """Return sessions merged with any newer snapshot written by another worker."""
+        raw_local = self._state.get("sessions")
+        local_sessions: dict[str, dict[str, Any]] = raw_local if isinstance(raw_local, dict) else {}
+        if not self._stateless:
+            current_stat = _stat_token(self._path)
+            if current_stat is not None and current_stat != self._last_disk_stat:
+                disk_data = self._read_disk_sessions_locked(current_stat)
+                if disk_data is not None:
+                    disk_sessions, disk_merge_base = disk_data
+                    candidates = [
+                        parsed
+                        for src in (disk_sessions, self._pending_session_deltas)
+                        for item in src.values()
+                        if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+                    ]
+                    reference_time = max([_utc_now(), *candidates])
+                    merged = _merge_session_deltas(
+                        disk_sessions,
+                        self._pending_session_deltas,
+                        reference_time=reference_time,
+                        base_merge_base=disk_merge_base,
+                    )
+                    if self._pending_expired_deltas:
+                        idle_cutoff_iso = _to_utc_iso(
+                            reference_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                        )
+                        merge_cutoff_iso = _to_utc_iso(
+                            reference_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+                        )
+                        live_merge_base = _collect_expired_merge_base(
+                            disk_merge_base,
+                            disk_sessions,
+                            idle_cutoff_iso=idle_cutoff_iso,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                        )
+                        _apply_expired_deltas_to_merge_state(
+                            merged,
+                            live_merge_base,
+                            self._pending_expired_deltas,
+                            idle_cutoff_iso=idle_cutoff_iso,
+                            merge_cutoff_iso=merge_cutoff_iso,
+                            window=timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS),
+                        )
+                    return merged
+        candidates = [
+            parsed
+            for item in local_sessions.values()
+            if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+        ]
+        reference_time = max([_utc_now(), *candidates])
+        return _prune_idle_sessions(local_sessions, reference_time=reference_time)
+
+    def _sessions_snapshot_locked(self) -> dict[str, dict[str, Any]]:
+        """Per-session stats, same base fields as projects plus ``savings_percent_basis``."""
+        sessions = self._effective_sessions_locked()
+        ranked = sorted(
+            sessions.items(),
+            key=lambda item: item[1]["tokens_saved"],
+            reverse=True,
+        )
+        return {session_id: _session_view(entry) for session_id, entry in ranked}
+
+    def session_response(self, session_id: str) -> dict[str, Any] | None:
+        """One session's stats row for ``GET /stats/sessions/<id>``.
+
+        Returns the same view as a ``_sessions_snapshot_locked`` row, or
+        ``None`` when the session id is unknown or unusable.
+        """
+        key = sanitize_session_id(session_id)
+        if key is None:
+            return None
+        with self._lock:
+            entry = self._effective_sessions_locked().get(key)
+            if not isinstance(entry, dict):
+                return None
+            return _session_view(entry)
 
     def _by_model_snapshot_locked(self) -> dict[str, dict[str, Any]]:
         """Per-model stats ranked by savings."""
@@ -1776,6 +2829,7 @@ class SavingsTracker:
                 }
             )
             response["projects"] = self._projects_snapshot_locked()
+            response["sessions"] = self._sessions_snapshot_locked()
             return response
 
     def stats_preview(self, recent_points: int = 20, model: str = "") -> dict[str, Any]:
@@ -1929,31 +2983,33 @@ class SavingsTracker:
             "display_session": _empty_display_session(),
             "history": [],
             "projects": {},
+            "sessions": {},
+            "session_merge_base": {},
             "by_model": {},
         }
 
-    def _load_state(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return self._default_state()
-
+    def _load_state(self) -> tuple[dict[str, Any], tuple[int, int, int, int] | None]:
         try:
             with open(self._path, encoding="utf-8") as f:
+                loaded_stat = _stat_token_from_stat(os.fstat(f.fileno()))
                 raw = json.load(f)
+        except FileNotFoundError:
+            return self._default_state(), None
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Failed to load savings history from %s: %s", self._path, e)
             self._persistence_healthy = False
             self._persistence_error = str(e)
             self._preserve_corrupt_file()
-            return self._default_state()
+            return self._default_state(), None
 
         if not isinstance(raw, dict):
             self._persistence_healthy = False
             self._persistence_error = "Savings state root must be a JSON object"
             self._preserve_corrupt_file()
-            return self._default_state()
+            return self._default_state(), None
         if _coerce_int(raw.get("schema_version")) != SCHEMA_VERSION:
             self._needs_schema_save = True
-        return self._sanitize_state(raw)
+        return self._sanitize_state(raw), loaded_stat
 
     def _preserve_corrupt_file(self) -> None:
         """Best-effort retention of unreadable state before starting fresh."""
@@ -2109,6 +3165,20 @@ class SavingsTracker:
                 migrated_at = _to_utc_iso(_utc_now())
                 self._needs_schema_save = True
 
+        raw_sessions = _normalize_sessions(raw.get("sessions"), expire_idle=False)
+        raw_merge_base = _normalize_sessions(raw.get("session_merge_base"), expire_idle=False)
+        startup_candidates = [
+            parsed
+            for src in (raw_sessions, raw_merge_base)
+            for item in src.values()
+            if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+        ]
+        startup_ref = max([_utc_now(), *startup_candidates])
+        active_sessions, merge_base = _partition_sessions_for_persistence(
+            raw_sessions,
+            raw_merge_base,
+            reference_time=startup_ref,
+        )
         state = {
             "schema_version": SCHEMA_VERSION,
             "lifetime": {
@@ -2126,8 +3196,7 @@ class SavingsTracker:
                 "total_input_cost_usd": round(lifetime_input_cost_usd, 6),
                 "output_tokens_saved": lifetime_output_tokens_saved,
                 "output_savings_usd": round(lifetime_output_savings_usd, 6),
-                # A high end below the low end can only come from the history
-                # repair above raising the low end; never let the band invert.
+                # A high end below the low end can only come from the history repair above raising the low end; never let the band invert.
                 "output_tokens_saved_high": max(
                     lifetime_output_tokens_saved_high or 0, lifetime_output_tokens_saved
                 ),
@@ -2140,6 +3209,8 @@ class SavingsTracker:
             "display_session": _normalize_display_session(raw.get("display_session")),
             "history": normalized_history,
             "projects": _normalize_projects(raw.get("projects")),
+            "sessions": active_sessions,
+            "session_merge_base": merge_base,
             "by_model": _normalize_by_model(raw.get("by_model")),
         }
         raw_lifetime_metrics = raw.get("lifetime_metrics")
@@ -2299,61 +3370,158 @@ class SavingsTracker:
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            saved_at = _to_utc_iso(_utc_now())
-            lifetime_metrics = self._persistent_metrics.to_dict()
-            lifetime_metrics["persistence"]["last_saved_at"] = saved_at
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "lifetime": self._state["lifetime"],
-                "display_session": self._state["display_session"],
-                "history": self._state["history"],
-                "projects": self._state.get("projects", {}),
-                "by_model": self._state.get("by_model", {}),
-                "lifetime_metrics": lifetime_metrics,
-            }
-            json_data = json.dumps(payload, separators=(",", ":"))
-
-            fd, tmp_path = tempfile.mkstemp(
-                dir=self._path.parent,
-                prefix=".proxy_savings_",
-                suffix=".tmp",
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(json_data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                Path(tmp_path).replace(self._path)
-            except Exception:
+            lock_path = self._path.with_name(f".{self._path.name}.lock")
+            with _exclusive_file_lock(lock_path):
+                sessions_to_write: dict[str, dict[str, Any]] | None = None
+                merge_base_to_write: dict[str, dict[str, Any]] = {}
+                # Any read or parse failure other than "no file yet" must abort the save:
+                # writing without the sibling snapshot would erase its sessions.
+                # The outer handler keeps pending deltas for the next attempt.
                 try:
-                    Path(tmp_path).unlink()
+                    current_stat = _stat_token_from_stat(self._path.stat())
+                except FileNotFoundError:
+                    current_stat = None
+                if current_stat is not None and current_stat != self._last_disk_stat:
+                    try:
+                        with open(self._path, encoding="utf-8") as handle:
+                            disk_raw = json.load(handle)
+                        if isinstance(disk_raw, dict):
+                            disk_sessions = _normalize_sessions(
+                                disk_raw.get("sessions"), expire_idle=False
+                            )
+                            disk_merge_base = _normalize_sessions(
+                                disk_raw.get("session_merge_base"), expire_idle=False
+                            )
+                            candidates = [
+                                parsed
+                                for src in (disk_sessions, self._pending_session_deltas)
+                                for item in src.values()
+                                if (parsed := _parse_timestamp(item.get("last_activity_at")))
+                                is not None
+                            ]
+                            ref_time = max([_utc_now(), *candidates])
+                            unmerged_expired: dict[str, dict[str, Any]] = {}
+                            merged_sessions = _merge_session_deltas(
+                                disk_sessions,
+                                self._pending_session_deltas,
+                                reference_time=ref_time,
+                                base_merge_base=disk_merge_base,
+                                unmerged_expired_out=unmerged_expired,
+                            )
+                            idle_cutoff_iso = _to_utc_iso(
+                                ref_time - timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                            )
+                            merge_cutoff_iso = _to_utc_iso(
+                                ref_time - timedelta(hours=DEFAULT_SESSION_MERGE_BASE_HOURS)
+                            )
+                            seed_merge_base = _collect_expired_merge_base(
+                                disk_merge_base,
+                                disk_sessions,
+                                idle_cutoff_iso=idle_cutoff_iso,
+                                merge_cutoff_iso=merge_cutoff_iso,
+                            )
+                            window = timedelta(hours=DEFAULT_SESSION_INACTIVITY_HOURS)
+                            if self._pending_expired_deltas:
+                                _apply_expired_deltas_to_merge_state(
+                                    merged_sessions,
+                                    seed_merge_base,
+                                    self._pending_expired_deltas,
+                                    idle_cutoff_iso=idle_cutoff_iso,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                    window=window,
+                                )
+                            if unmerged_expired:
+                                _apply_expired_deltas_to_merge_state(
+                                    merged_sessions,
+                                    seed_merge_base,
+                                    unmerged_expired,
+                                    idle_cutoff_iso=idle_cutoff_iso,
+                                    merge_cutoff_iso=merge_cutoff_iso,
+                                    window=window,
+                                )
+                            sessions_to_write, merge_base_to_write = (
+                                _partition_sessions_for_persistence(
+                                    merged_sessions,
+                                    seed_merge_base,
+                                    reference_time=ref_time,
+                                )
+                            )
+                    except ValueError as e:
+                        raise OSError(f"Unreadable savings snapshot: {e}") from e
+                    if sessions_to_write is None:
+                        raise OSError("Savings state root must be a JSON object")
+                if sessions_to_write is None:
+                    local_sessions = self._state.get("sessions", {})
+                    candidates = [
+                        parsed
+                        for item in local_sessions.values()
+                        if (parsed := _parse_timestamp(item.get("last_activity_at"))) is not None
+                    ]
+                    ref_time = max([_utc_now(), *candidates])
+                    sessions_to_write, merge_base_to_write = _partition_sessions_for_persistence(
+                        local_sessions,
+                        self._state.get("session_merge_base", {}),
+                        reference_time=ref_time,
+                    )
+
+                saved_at = _to_utc_iso(_utc_now())
+                lifetime_metrics = self._persistent_metrics.to_dict()
+                lifetime_metrics["persistence"]["last_saved_at"] = saved_at
+                payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "lifetime": self._state["lifetime"],
+                    "display_session": self._state["display_session"],
+                    "history": self._state["history"],
+                    "projects": self._state.get("projects", {}),
+                    "sessions": sessions_to_write,
+                    "by_model": self._state.get("by_model", {}),
+                    "lifetime_metrics": lifetime_metrics,
+                }
+                if merge_base_to_write:
+                    payload["session_merge_base"] = merge_base_to_write
+                json_data = json.dumps(payload, separators=(",", ":"))
+
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=self._path.parent,
+                    prefix=".proxy_savings_",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(json_data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                        written_stat = _stat_token_from_stat(os.fstat(f.fileno()))
+                    Path(tmp_path).replace(self._path)
+                except Exception:
+                    try:
+                        Path(tmp_path).unlink()
+                    except OSError:
+                        pass
+                    raise
+
+                # Persist the rename itself: the fsync above flushed the file's bytes, but the directory entry needs a directory fsync (POSIX).
+                try:
+                    dir_fd = os.open(self._path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
                 except OSError:
                     pass
-                raise
 
-            # Persist the rename itself — the fsync above flushed the file's
-            # bytes, but the directory entry the rename created isn't durable
-            # until the parent directory is fsynced too (POSIX). Best-effort —
-            # directory fsync is unsupported on Windows and some virtual
-            # filesystems; the file and atomic rename are already durable, so a
-            # failure here only forgoes the last-save crash guarantee, never
-            # correctness. (FP4b)
-            try:
-                dir_fd = os.open(self._path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
-
-            # Reset only after a durable write. A failed save leaves the counter
-            # untouched so the next record retries instead of waiting a full window.
-            self._persistent_metrics.set_last_saved_at(saved_at)
-            self._persistence_healthy = True
-            self._persistence_error = None
-            self._needs_schema_save = False
-            self._since_save = 0
+                # Reset only after a durable write. A failed save leaves the counter and pending deltas untouched so the next record retries.
+                self._state["sessions"] = sessions_to_write
+                self._state["session_merge_base"] = merge_base_to_write
+                self._pending_session_deltas.clear()
+                self._pending_expired_deltas.clear()
+                self._last_disk_stat = written_stat
+                self._disk_sessions_cache = None
+                self._persistent_metrics.set_last_saved_at(saved_at)
+                self._persistence_healthy = True
+                self._persistence_error = None
+                self._needs_schema_save = False
+                self._since_save = 0
         except OSError as e:
             logger.warning("Failed to save savings history to %s: %s", self._path, e)
             self._persistence_healthy = False

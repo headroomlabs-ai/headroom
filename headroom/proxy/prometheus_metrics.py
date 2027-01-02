@@ -984,6 +984,9 @@ class PrometheusMetrics:
         # High end of a modelled output-savings range; None means "same as low".
         output_tokens_saved_high: int | None = None,
         project: str | None = None,
+        # Harness session id for per-session savings attribution; rides the same
+        # record path as ``project`` (see headroom.proxy.session_policy).
+        session_id: str | None = None,
         client: str | None = None,
         tool_search_saved: int = 0,
         # The share of ``tokens_saved`` an earlier turn of the conversation
@@ -1274,6 +1277,7 @@ class PrometheusMetrics:
                 provider=provider,
                 agent=client,
                 project=project,
+                session_id=session_id,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 uncached_input_tokens=uncached_input_tokens,
@@ -1342,6 +1346,7 @@ class PrometheusMetrics:
                 model=model,
                 client=client or "proxy",
                 source="proxy",
+                session=session_id,
                 # The two layers, kept APART on disk. They price against
                 # different regions of the request (live zone vs cached prefix)
                 # and therefore at different rates, so a ledger that stores only

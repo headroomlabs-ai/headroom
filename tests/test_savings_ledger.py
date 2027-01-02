@@ -628,8 +628,8 @@ def test_append_warning_names_only_the_type_of_a_non_os_error(
     def fail(*_args, **_kwargs):
         raise TypeError("secret-looking event payload")
 
-    # Shadow open() inside the module only, so nothing else is affected.
-    monkeypatch.setattr(L, "open", fail, raising=False)
+    # Shadow open_owner_only() inside the module only, so nothing else is affected.
+    monkeypatch.setattr(L, "open_owner_only", fail)
     assert not L.record_savings_event(
         tokens_before=1000, tokens_after=400, path=tmp_path / "savings_events.jsonl"
     )

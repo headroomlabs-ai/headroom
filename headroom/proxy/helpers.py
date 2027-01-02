@@ -349,20 +349,33 @@ def extract_tags(headers: Any) -> dict[str, str]:
     Header name match is case-insensitive; the returned key has the
     ``x-headroom-`` prefix stripped.
 
-    Credential-bearing headers are never tags. ``x-headroom-proxy-token`` is
-    the proxy's own bearer and gateways (Kong, Envoy, LiteLLM) send it on every
-    turn; before this filter it landed in ``RequestOutcome.tags`` and from
-    there in the request log, dashboard facets and every export that carries
-    tags. The rule lives in :mod:`internal_header_policy` so producers and
-    consumers of tags agree on it.
+    Credential-bearing headers and reserved ``_headroom_*`` internal tag keys
+    (such as ``_headroom_session_id``, ``_headroom_savings_attribution``,
+    ``_headroom_stage_timing``, and ``_headroom_turn``) are never extracted
+    from inbound headers. ``x-headroom-proxy-token`` is the proxy's own bearer
+    and gateways (Kong, Envoy, LiteLLM) send it on every turn; before this
+    filter it landed in ``RequestOutcome.tags`` and from there in the request
+    log, dashboard facets and every export that carries tags. The credential
+    rule lives in :mod:`internal_header_policy` so producers and consumers of
+    tags agree on it.
     """
     from headroom.proxy.internal_header_policy import is_credential_header
+    from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG
+    from headroom.proxy.session_policy import SESSION_TAG
+    from headroom.telemetry.turns import TURN_TAG
 
-    return {
-        k.lower().replace("x-headroom-", ""): v
-        for k, v in headers.items()
-        if k.lower().startswith("x-headroom-") and not is_credential_header(k)
-    }
+    reserved = frozenset({SESSION_TAG, SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG, TURN_TAG})
+    tags: dict[str, str] = {}
+    for k, v in headers.items():
+        lowered = str(k).lower()
+        if not lowered.startswith("x-headroom-") or is_credential_header(lowered):
+            continue
+        tag_key = lowered.removeprefix("x-headroom-")
+        stripped = tag_key.strip()
+        if not stripped or stripped in reserved or stripped.startswith("_headroom_"):
+            continue
+        tags[tag_key] = v
+    return tags
 
 
 MODEL_CONTEXT_HEADER = "x-headroom-model-context"
