@@ -3419,7 +3419,7 @@ class SavingsTracker:
             with _exclusive_file_lock(lock_path):
                 sessions_to_write: dict[str, dict[str, Any]] | None = None
                 merge_base_to_write: dict[str, dict[str, Any]] = {}
-                # Any read failure other than "no file yet" must abort the save:
+                # Any read or parse failure other than "no file yet" must abort the save:
                 # writing without the sibling snapshot would erase its sessions.
                 # The outer handler keeps pending deltas for the next attempt.
                 try:
@@ -3491,8 +3491,10 @@ class SavingsTracker:
                                     reference_time=ref_time,
                                 )
                             )
-                    except json.JSONDecodeError:
-                        pass
+                    except ValueError as e:
+                        raise OSError(f"Unreadable savings snapshot: {e}") from e
+                    if sessions_to_write is None:
+                        raise OSError("Savings state root must be a JSON object")
                 if sessions_to_write is None:
                     local_sessions = self._state.get("sessions", {})
                     candidates = [
