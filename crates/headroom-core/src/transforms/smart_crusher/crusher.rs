@@ -542,15 +542,17 @@ impl SmartCrusher {
         };
         let hook = prose_hook.map(|_| &recording as &ProseHook<'_>);
         // A string that is most of the document is the answer itself: hiding it
-        // only makes the model fetch it back.
-        let text_max = content.len() / 2;
+        // only makes the model fetch it back. Measured on the compact form:
+        // `\u` escapes and indentation would make the text look small.
+        let text_max =
+            crate::transforms::anchor_selector::python_safe_json_dumps(&parsed).len() / 2;
         let (mut crushed, mut info) =
             self.process_value_with_hook(&parsed, 0, query_context, bias, hook, text_max);
         // Many smaller texts can add up to the answer too: then hide nothing
-        // readable, rows included.
+        // readable, rows included (the hook's own markers hide text too).
         if self.hidden_text_bytes(&crushed, &parsed) > text_max {
             (crushed, info) =
-                self.process_value_with_hook(&parsed, 0, query_context, bias, hook, HIDE_NOTHING);
+                self.process_value_with_hook(&parsed, 0, query_context, bias, None, HIDE_NOTHING);
         }
 
         // An unchanged value is passthrough, regardless of container type
@@ -3092,8 +3094,13 @@ mod tests {
             let nested = json!({"status": "ok", "value": wrapped.to_string()});
             let mut rows: Vec<Value> = (0..20).map(|i| json!({"id": i, "out": "ok"})).collect();
             rows[3]["out"] = json!(text.as_str());
-            for doc in [wrapped, nested, Value::Array(rows)] {
-                let out = c.crush(&doc.to_string(), "", 1.0).compressed;
+            let escaped: String = text.encode_utf16().map(|u| format!("\\u{u:04x}")).collect();
+            let docs = [wrapped, nested, Value::Array(rows)].map(|doc| doc.to_string());
+            for doc in docs
+                .into_iter()
+                .chain([format!(r#"{{"result":"{escaped}"}}"#)])
+            {
+                let out = c.crush(&doc, "", 1.0).compressed;
                 assert!(
                     !out.contains(",string,") && !out.contains(",html,"),
                     "hidden: {out}"

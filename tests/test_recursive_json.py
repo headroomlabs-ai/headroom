@@ -244,6 +244,23 @@ def test_fold_text_in_json_leaves_text_it_cannot_rewrite_safely(extra: str) -> N
     assert fold_text_in_json(doc, _half) == doc
 
 
+def test_fold_text_in_json_bounds_the_texts_it_tries() -> None:
+    tried: list[str] = []
+    doc = json.dumps([{"v": f"{i}\n" + "line\n" * 100} for i in range(500)])
+    assert fold_text_in_json(doc, lambda text: tried.append(text) or text) == doc
+    assert len(tried) <= 50
+
+
+def test_router_never_drops_rows_without_a_marker_when_it_folds_text() -> None:
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False, ccr_inject_marker=False))
+    doc = {"log": "the same line again\n" * 40, "ids": [f"id-{i}" for i in range(300)]}
+    out = router._crush_with_folded_text(json.dumps(doc), "", 1.0)
+    assert out is not None
+    assert json.loads(out[0])["ids"] == doc["ids"]
+
+
 def test_router_folds_search_output_held_in_json() -> None:
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
     from headroom.transforms.lossless_compaction import path_unheading

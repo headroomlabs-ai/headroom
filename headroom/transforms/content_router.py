@@ -6522,7 +6522,9 @@ class ContentRouter(Transform):
             strategy = self._strategy_from_detection_type(_detect_content(text).content_type)
             if self._keeps_file_bytes(text, strategy):
                 return text
-            return self._lossless_first(text, strategy)[0]
+            folded_text, label = self._lossless_first(text, strategy)
+            # Closing up a layout changes the spacing: not exact.
+            return text if label == "lossless_layout" else folded_text
 
         if not _content_is_valid_json(content):
             return None
@@ -6533,7 +6535,8 @@ class ContentRouter(Transform):
             "smart_crusher", CompressionStrategy.SMART_CRUSHER, folded, context, bias
         )
         result = output.content if output is not None and output.compressed else folded
-        if contains_removal_marker(result):
+        # Without markers a dropped row leaves no trace to check for.
+        if contains_removal_marker(result) or not self.config.ccr_inject_marker:
             result = folded
         return result, _estimate_tokens(result)
 

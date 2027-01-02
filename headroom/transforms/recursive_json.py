@@ -292,9 +292,14 @@ def route_embedded_json(
 _STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"(\s*:)?')
 #: Shorter text is left alone: a fold has nothing to gain there.
 _MIN_TEXT_CHARS = 256
+#: Nor is text below this share of the document offered. Detecting and folding
+#: takes milliseconds per text, so this bounds the work to 50 texts.
+_MIN_TEXT_SHARE = 50
 
 
-def fold_text_in_json(document: str, fold: Callable[[str], str]) -> str:
+def fold_text_in_json(
+    document: str, fold: Callable[[str], str], min_chars: int | None = None
+) -> str:
     """``document`` (valid JSON) with each long multi-line string value put
     through ``fold``, including values of JSON held inside a string.
 
@@ -302,10 +307,11 @@ def fold_text_in_json(document: str, fold: Callable[[str], str]) -> str:
     spacing keep their bytes. A fold is kept only if its literal is shorter.
     ``fold`` must be exact; text holding a ``<<ccr:`` marker is not offered.
     """
+    smallest = min_chars or max(_MIN_TEXT_CHARS, len(document) // _MIN_TEXT_SHARE)
 
     def replace(match: re.Match[str]) -> str:
         literal = match.group()
-        if match.group(1) or len(literal) < _MIN_TEXT_CHARS or "\\n" not in literal:
+        if match.group(1) or len(literal) < smallest or "\\n" not in literal:
             return literal
         try:
             text = json.loads(literal)
@@ -314,7 +320,7 @@ def fold_text_in_json(document: str, fold: Callable[[str], str]) -> str:
             return literal
         if "<<ccr:" in text:
             return literal
-        folded = fold_text_in_json(text, fold) if _is_json_container(text) else fold(text)
+        folded = fold_text_in_json(text, fold, smallest) if _is_json_container(text) else fold(text)
         shorter = json.dumps(folded, ensure_ascii=False)
         return shorter if folded != text and len(shorter) < len(literal) else literal
 
