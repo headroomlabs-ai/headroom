@@ -159,6 +159,20 @@ def test_cold_request_records_raised_floor_through_response():
     assert warm[:5] == cold[:5]
 
 
+def test_an_unanswered_cold_request_keeps_its_raised_floor_for_a_retry():
+    from headroom.cache.prefix_tracker import SessionTrackerStore
+
+    store = SessionTrackerStore()
+    messages = _history(3, "u")
+    request = contextvars.Context()
+    tracker = request.run(store.resolve_tracker, "sid", "openai", messages=messages)
+    request.run(tracker.raise_reasoning_drop_floor, 2)
+
+    retry = contextvars.Context()
+    assert retry.run(store.resolve_tracker, "sid", "openai", messages=messages) is tracker
+    assert retry.run(tracker.request_reasoning_drop_floor) == 2
+
+
 def test_cold_request_floor_write_isolated_from_sibling_through_response():
     from headroom.cache.prefix_tracker import _resolved_turn
 

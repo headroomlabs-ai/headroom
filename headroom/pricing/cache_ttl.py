@@ -6,7 +6,7 @@ rate rather than as independent per-model numbers:
 ===============  ==========  ==================================================
 Traffic          Multiplier  Notes
 ===============  ==========  ==================================================
-cache read       ``0.10x``   Any TTL — reads are the same price either way.
+cache read       ``0.10x``   Any TTL. Lower on some 5.x releases (0.05x/0.025x).
 cache write 5m   ``1.25x``   The default TTL.
 cache write 1h   ``2.00x``   Survives 12x longer for 1.6x the write price.
 ===============  ==========  ==================================================
@@ -34,9 +34,12 @@ from __future__ import annotations
 
 from typing import Literal
 
+from headroom.cache_economics import cache_read_multiplier
+
 CacheTTL = Literal["5m", "1h"]
 
-#: Cache reads cost this multiple of the base input rate, at either TTL.
+#: Cache reads cost this multiple of the base input rate, at either TTL, on
+#: models without their own read rate (see :func:`cache_read_multiplier`).
 CACHE_READ_MULTIPLIER = 0.10
 
 #: Cache writes cost this multiple of the base input rate, by TTL.
@@ -59,20 +62,21 @@ def cache_write_multiplier(ttl: str) -> float:
         raise ValueError(f"unknown cache TTL {ttl!r} (known: {known})") from None
 
 
-def cache_rates_per_1m(input_per_1m: float) -> dict[str, float]:
+def cache_rates_per_1m(input_per_1m: float, model: str | None = None) -> dict[str, float]:
     """Derive per-1M-token cache rates from a model's base input rate.
 
+    ``model`` selects its read multiplier; ``None`` uses the standard 0.1x.
     Returns ``{"read": …, "write_5m": …, "write_1h": …}`` in the same units as
     ``input_per_1m`` (USD per 1M tokens).
     """
     return {
-        "read": input_per_1m * CACHE_READ_MULTIPLIER,
+        "read": input_per_1m * cache_read_multiplier(model, CACHE_READ_MULTIPLIER),
         "write_5m": input_per_1m * CACHE_WRITE_MULTIPLIERS["5m"],
         "write_1h": input_per_1m * CACHE_WRITE_MULTIPLIERS["1h"],
     }
 
 
-def ttl_breakeven_share() -> float:
+def ttl_breakeven_share(model: str | None = None) -> float:
     """Return the share of cache writes above which the 1h TTL is cheaper.
 
     Let ``W`` be total cache-write tokens and ``G`` the subset written again
@@ -84,10 +88,11 @@ def ttl_breakeven_share() -> float:
         (W - G) * write_1h + G * read  <  W * write_5m
         =>  G / W  >  (write_1h - write_5m) / (write_1h - read)
 
-    The threshold is scale- and model-independent because every term is a
-    multiple of the same base input rate: ``(2.00 - 1.25) / (2.00 - 0.10)``,
-    i.e. **39.5%**.
+    The threshold is scale-independent because every term is a multiple of
+    the same base input rate. It depends on the model only through its read
+    multiplier: ``(2.00 - 1.25) / (2.00 - 0.10)``, i.e. **39.5%**, at the
+    standard 0.1x; 38.5% at 0.05x and 38.0% at 0.025x.
     """
     w5 = CACHE_WRITE_MULTIPLIERS["5m"]
     w1h = CACHE_WRITE_MULTIPLIERS["1h"]
-    return (w1h - w5) / (w1h - CACHE_READ_MULTIPLIER)
+    return (w1h - w5) / (w1h - cache_read_multiplier(model, CACHE_READ_MULTIPLIER))

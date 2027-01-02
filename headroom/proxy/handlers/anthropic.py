@@ -147,6 +147,43 @@ _LOCAL_OMLX_MODEL_PREFIXES: tuple[str, ...] = (
 )
 
 
+def _live_ends(messages: list[dict[str, Any]]) -> dict[int, int]:
+    """Map each earlier user message to the last index of the request that sent it new.
+
+    A client sends a request whenever a user message is answered, so the
+    requests of a conversation end at each user message followed by an
+    assistant reply, and at the newest message. Each earlier user message was
+    new (part of the turn after the last assistant reply) in the request that
+    ends at the first such boundary at or after it. Messages new in this very
+    request are left out. Empty unless the newest message is the user's.
+    """
+    roles = [m.get("role") if isinstance(m, dict) else None for m in messages]
+    if not roles or roles[-1] != "user":
+        return {}
+    last = len(roles) - 1
+    ends = [i for i in range(last) if roles[i] == "user" and roles[i + 1] == "assistant"]
+    out: dict[int, int] = {}
+    j = 0
+    for i in range(last):
+        while j < len(ends) and ends[j] < i:
+            j += 1
+        if roles[i] == "user" and j < len(ends):
+            out[i] = ends[j]
+    return out
+
+
+def _marks_newest_message(messages: list[dict[str, Any]]) -> bool:
+    """True when the client put a ``cache_control`` marker on its newest message."""
+    if not messages or not isinstance(messages[-1], dict):
+        return False
+    last = messages[-1]
+    content = last.get("content")
+    return "cache_control" in last or (
+        isinstance(content, list)
+        and any(isinstance(b, dict) and "cache_control" in b for b in content)
+    )
+
+
 def _cache_usage_reported(usage: Any) -> bool:
     """True when a response's ``usage`` carries both prompt-cache counters.
 
@@ -159,6 +196,25 @@ def _cache_usage_reported(usage: Any) -> bool:
         isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
     )
+
+
+def _cache_confirmed_empty(rounds: list[Any]) -> bool:
+    """True when every upstream reply of a turn reported both cache counters as zero.
+
+    A turn may take several calls (retrieval, memory, a hook re-drive); one that
+    used the cache, or did not say, means the turn is not known cold.
+    """
+    usages = [reply.get("usage") if isinstance(reply, dict) else None for reply in rounds]
+    return bool(usages) and all(
+        _cache_usage_reported(usage)
+        and usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"] == 0
+        for usage in usages
+    )
+
+
+def _rejected_unrun(response: httpx.Response) -> bool:
+    """True for a plain 4xx: the request never ran, so it cannot have used the cache."""
+    return 400 <= response.status_code < 500 and "in_band_error" not in response.extensions
 
 
 def is_omlx_local_model(model: Any) -> bool:
@@ -746,6 +802,7 @@ class AnthropicHandlerMixin:
             status_code,
             json=folded,
             headers=sanitize_forwarded_response_headers(response.headers, "content-type"),
+            extensions={"in_band_error": True} if folded.get("type") == "error" else {},
         )
 
     async def _count_tokens_offloaded(self, model, messages):  # noqa: ANN001, ANN201
@@ -2430,6 +2487,70 @@ class AnthropicHandlerMixin:
             _prev_cc_ttl = previous_turn_cache_ttl(
                 getattr(prefix_tracker, "_prev_cache_ttl_at_fetch", None), _cc_ttl
             )
+            # With no record of this lineage (a new conversation, or a lost
+            # record: a restart without HEADROOM_PREFIX_STATE_FILE, another
+            # proxy instance, an evicted tracker), each earlier user message is
+            # compressed as a proxy that held the record compressed it. That
+            # proxy saw the provider's cache usage. For a Claude model it saw
+            # none when the request carries no message breakpoint, since Claude
+            # reads and writes cache entries only at breakpoints (see
+            # messages_can_hit_prompt_cache): it priced P_alive = 0, the same as
+            # a lineage whose last response reported cache usage and cached
+            # nothing. Otherwise the provider confirmed each turn as it was
+            # forwarded while new, and the record replayed those bytes from then
+            # on. ``live_ends`` names the request each message was new in, so
+            # the router treats it as it did then (compression is deterministic):
+            # the newest message verbatim if it was a prompt or the client marked
+            # it, otherwise gated against what followed it in that request.
+            #
+            # No better than before: a restart without the state file after a
+            # turn that cached nothing, two instances taking turns from the
+            # first request with string content, and a cache-mode restart with
+            # list content. Worse: a cache the client built before any proxy
+            # saw the conversation, when each request sends two user messages
+            # (the first of each pair is gated as new against a cache that holds
+            # it verbatim). Also not covered: a provider that confirmed less
+            # than the whole turn.
+            #
+            # Text user messages reach the gate only when compress_user_messages
+            # resolves on, as under the default "coding" savings profile;
+            # HEADROOM_COMPRESS_USER_MESSAGES=0, or a ProxyConfig built with no
+            # profile, leaves them verbatim. Tool results reach it either way.
+            from headroom.cache.prefix_tracker import messages_can_hit_prompt_cache
+            from headroom.cache_economics import caches_only_at_breakpoints
+
+            _cache_known_cold = getattr(prefix_tracker, "cache_known_cold", None)
+            _cache_has_record = getattr(prefix_tracker, "cache_has_record", None)
+            _no_record = callable(_cache_has_record) and not _cache_has_record()
+            cache_cold = (callable(_cache_known_cold) and bool(_cache_known_cold())) or (
+                _no_record
+                and caches_only_at_breakpoints(model)
+                and not messages_can_hit_prompt_cache(
+                    original_client_messages, top_level_marker=_top_cache_control is not None
+                )
+            )
+            from headroom.paths import retains_content
+
+            # Only the net-cost gate reads live_ends. HEADROOM_STATE=none keeps
+            # no forwarded snapshot, so in token mode a proxy holding the record
+            # recompresses every turn rather than replaying it: no arrival view.
+            live_ends = (
+                _live_ends(messages)
+                if _no_record
+                and not cache_cold
+                and os.environ.get("HEADROOM_NET_COST_POLICY") == "1"
+                and (retains_content() or is_cache_mode(self.config.mode))
+                else {}
+            )
+            # What the router kept verbatim in a turn's newest message: in cache
+            # mode, whose later turns take the stable-delta path, block content;
+            # otherwise text under the client's marker.
+            live_verbatim: str | None = None
+            if live_ends:
+                if is_cache_mode(self.config.mode):
+                    live_verbatim = "blocks"
+                elif _marks_newest_message(original_client_messages):
+                    live_verbatim = "text"
             if is_cache_mode(self.config.mode):
                 frozen_message_count = self._strict_previous_turn_frozen_count(
                     original_client_messages,
@@ -2669,7 +2790,10 @@ class AnthropicHandlerMixin:
                         # Recompute the frozen prefix from the request instead
                         # of replaying a stored copy (headroom.cache.prefix_replay).
                         # Runs inline: a background pass would send a tail one
-                        # way now and another way once it lands.
+                        # way now and another way once it lands. idle_seconds
+                        # and cache_cold stay out: they are this process's view
+                        # of the lineage, and every earlier tail must compress
+                        # to the same bytes on any replica, with or without it.
                         _replay_kwargs = {
                             "token_counter": tokenizer,
                             "model_limit": context_limit,
@@ -2771,6 +2895,9 @@ class AnthropicHandlerMixin:
                                     frozen_message_count=frozen_message_count,
                                     prefix_replay_guaranteed=True,
                                     idle_seconds=idle_seconds,
+                                    cache_cold=cache_cold,
+                                    live_ends=live_ends,
+                                    live_verbatim=live_verbatim,
                                     biases=biases,
                                     protect=protect,
                                     request_id=request_id,
@@ -2820,6 +2947,9 @@ class AnthropicHandlerMixin:
                                             frozen_message_count=frozen_message_count,
                                             prefix_replay_guaranteed=True,
                                             idle_seconds=idle_seconds,
+                                            cache_cold=cache_cold,
+                                            live_ends=live_ends,
+                                            live_verbatim=live_verbatim,
                                             biases=biases,
                                             protect=protect,
                                             request_id=request_id,
@@ -2875,6 +3005,9 @@ class AnthropicHandlerMixin:
                                         frozen_message_count=frozen_message_count,
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -2911,6 +3044,9 @@ class AnthropicHandlerMixin:
                                     context=extract_user_query(messages),
                                     frozen_message_count=frozen_message_count,
                                     prefix_replay_guaranteed=True,
+                                    cache_cold=cache_cold,
+                                    live_ends=live_ends,
+                                    live_verbatim=live_verbatim,
                                     biases=biases,
                                     protect=protect,
                                     request_id=request_id,
@@ -2975,6 +3111,9 @@ class AnthropicHandlerMixin:
                                         context=extract_user_query(messages),
                                         frozen_message_count=frozen_message_count,
                                         prefix_replay_guaranteed=True,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -3054,6 +3193,9 @@ class AnthropicHandlerMixin:
                                         # here as on every other path (#1174).
                                         prefix_replay_guaranteed=True,
                                         idle_seconds=idle_seconds,
+                                        cache_cold=cache_cold,
+                                        live_ends=live_ends,
+                                        live_verbatim=live_verbatim,
                                         biases=biases,
                                         protect=protect,
                                         request_id=request_id,
@@ -3204,7 +3346,7 @@ class AnthropicHandlerMixin:
             # ALSO skip when overlay_cached_prefix just replayed a byte-identical
             # cached prefix (token mode): reverting to the raw originals there
             # would re-forward the uncompressed prefix and BUST the live prompt
-            # cache — trading a 90% read discount for a full re-write — which is
+            # cache — trading a 90-97.5% read discount for a full re-write — which is
             # far more expensive than the small tail inflation this guard exists
             # to avoid. The nominal "inflation" is also an artifact of comparing
             # the cached (compressed) forwarding against the raw original count.
@@ -4879,6 +5021,11 @@ class AnthropicHandlerMixin:
                                 ),
                                 cache_usage_reported=_cache_usage_reported(usage),
                             )
+                        elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                            prefix_tracker.note_unrecorded_cache_use(
+                                cr_tokens + cw_tokens,
+                                cache_usage_reported=_cache_usage_reported(usage),
+                            )
 
                         await self._record_request_outcome(
                             RequestOutcome(
@@ -5582,6 +5729,13 @@ class AnthropicHandlerMixin:
                         from headroom.proxy.memory_tool_stream import drop_hidden_round_thinking
 
                         first_resp_json = resp_json
+                        # Every 2xx reply of this turn, for the prefix tracker's
+                        # cold mark; ``resp_json`` ends up as the last one. A
+                        # continuation holds a None until its reply is read: one
+                        # that fails part way may have written the cache.
+                        cache_rounds: list[Any] = (
+                            [resp_json] if 200 <= response.status_code < 300 else []
+                        )
                         # Extra model requests made below inside this turn: CCR
                         # retrievals, the memory continuation and response-hook
                         # re-drives. The outcome is tagged with the count, as
@@ -5680,6 +5834,7 @@ class AnthropicHandlerMixin:
 
                                 cont_response: httpx.Response | None = None
                                 try:
+                                    cache_rounds.append(None)
                                     cont_response = await self._send_buffered_as_stream(
                                         _post_continuation,
                                         ccr_outbound_headers,
@@ -5695,6 +5850,8 @@ class AnthropicHandlerMixin:
                                         f"status={cont_response.status_code}, "
                                         f"content-encoding={cont_response.headers.get('content-encoding')}"
                                     )
+                                    if _rejected_unrun(cont_response):
+                                        cache_rounds.pop()
                                     if not 200 <= cont_response.status_code < 300:
                                         raise RuntimeError(
                                             "CCR continuation returned non-success status "
@@ -5702,6 +5859,7 @@ class AnthropicHandlerMixin:
                                         )
                                     result: dict[str, Any] = cont_response.json()
                                     logger.info(f"[{request_id}] CCR: Parsed JSON successfully")
+                                    cache_rounds[-1] = result
                                     return result
                                 except Exception as e:
                                     # Status and the upstream request id only:
@@ -5913,6 +6071,7 @@ class AnthropicHandlerMixin:
                                     if tools:
                                         continuation_body["tools"] = tools
 
+                                    cache_rounds.append(None)
                                     cont_response = await self._send_buffered_as_stream(
                                         partial(
                                             self._retry_request,
@@ -5928,6 +6087,9 @@ class AnthropicHandlerMixin:
                                     )
                                     continuation_rounds += 1
 
+                                    if _rejected_unrun(cont_response):
+                                        cache_rounds.pop()
+
                                     # Update response with continuation
                                     resp_json = cont_response.json()
                                     response = cont_response
@@ -5937,6 +6099,7 @@ class AnthropicHandlerMixin:
                                             f"upstream status {cont_response.status_code}"
                                         )
                                     else:
+                                        cache_rounds[-1] = resp_json
                                         logger.info(
                                             f"[{request_id}] Memory: Tool calls handled, "
                                             "continuation complete"
@@ -6002,6 +6165,7 @@ class AnthropicHandlerMixin:
                                 hook_messages: list[dict[str, Any]],
                             ) -> dict[str, Any]:
                                 continuation_body = {**body, "messages": hook_messages}
+                                cache_rounds.append(None)
                                 continuation_response = await self._send_buffered_as_stream(
                                     partial(
                                         self._retry_request,
@@ -6017,6 +6181,8 @@ class AnthropicHandlerMixin:
                                 )
                                 nonlocal continuation_rounds
                                 continuation_rounds += 1
+                                if _rejected_unrun(continuation_response):
+                                    cache_rounds.pop()
                                 if not 200 <= continuation_response.status_code < 300:
                                     raise RuntimeError(
                                         "turn hook re-drive returned non-success status "
@@ -6024,6 +6190,7 @@ class AnthropicHandlerMixin:
                                     )
                                 continuation_json = continuation_response.json()
                                 _hook_usage.record(continuation_json)
+                                cache_rounds[-1] = continuation_json
                                 return continuation_json
 
                             # Hooks re-ask from this reply, so it must be one
@@ -6109,8 +6276,10 @@ class AnthropicHandlerMixin:
                         # Track cache bust: tokens that lost their cache discount due to compression.
                         # If we had X tokens cached last turn and only Y hit cache this turn,
                         # then (X - Y) tokens were busted by our modifications.
+                        # An error reply has no cache counters to compare.
+                        succeeded = 200 <= response.status_code < 300
                         expected_cached = prefix_tracker._cached_token_count
-                        if expected_cached > 0 and tokens_saved > 0:
+                        if succeeded and expected_cached > 0 and tokens_saved > 0:
                             bust_tokens = max(0, expected_cached - cr_tokens)
                             if bust_tokens > 0:
                                 logger.info(
@@ -6167,41 +6336,45 @@ class AnthropicHandlerMixin:
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
                         key_fingerprint = None
-                        if hasattr(prefix_tracker, "classify_cache_miss"):
+                        if cache_rounds and hasattr(prefix_tracker, "classify_cache_miss"):
                             from headroom.cache.miss_forensics import fingerprint_or_none
 
                             key_fingerprint = fingerprint_or_none(
                                 body, deferred_tools_keyed=_deferred_tools_keyed
                             )
-                            miss = note_cache_attribution(
-                                prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cr_tokens,
-                                    current_forwarded_messages=tracker_forwarded,
-                                    key_fingerprint=key_fingerprint,
-                                    cache_write_tokens=cw_tokens,
-                                    model=model,
-                                    cache_write_5m_tokens=cw_5m_tokens,
-                                    cache_write_1h_tokens=cw_1h_tokens,
+                            # The counters are the last reply's: an error there has none to classify.
+                            if succeeded:
+                                miss = note_cache_attribution(
+                                    prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cr_tokens,
+                                        current_forwarded_messages=tracker_forwarded,
+                                        key_fingerprint=key_fingerprint,
+                                        cache_write_tokens=cw_tokens,
+                                        model=model,
+                                        cache_write_5m_tokens=cw_5m_tokens,
+                                        cache_write_1h_tokens=cw_1h_tokens,
+                                    )
                                 )
-                            )
-                            from headroom.cache.ttl_observations import (
-                                record_cache_observation,
-                            )
+                                from headroom.cache.ttl_observations import (
+                                    record_cache_observation,
+                                )
 
-                            record_cache_observation(
-                                provider="anthropic", model=model, attribution=miss
-                            )
-                            if miss.is_miss:
-                                logger.info(
-                                    f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
+                                record_cache_observation(
+                                    provider="anthropic", model=model, attribution=miss
                                 )
-                                await self.metrics.record_cache_miss_attribution(
-                                    provider_name, miss.reason, miss, model=model
-                                )
+                                if miss.is_miss:
+                                    logger.info(
+                                        f"[{request_id}] CACHE-MISS-ATTRIBUTION: {miss.describe()}"
+                                    )
+                                    await self.metrics.record_cache_miss_attribution(
+                                        provider_name, miss.reason, miss, model=model
+                                    )
                             if snapshot_ambiguous:
                                 prefix_tracker.note_unrecorded_key(key_fingerprint)
 
-                        if not snapshot_ambiguous:
+                        # No round got a 2xx: a rejected request says nothing
+                        # about the cache, so the turn is not recorded.
+                        if cache_rounds and not snapshot_ambiguous:
                             prefix_tracker.update_from_response(
                                 cache_read_tokens=cr_tokens,
                                 cache_write_tokens=cw_tokens,
@@ -6212,10 +6385,12 @@ class AnthropicHandlerMixin:
                                 max_frozen_messages=max_frozen_messages_for_injected_memory(
                                     memory_injected_text
                                 ),
-                                cache_usage_reported=_cache_usage_reported(
-                                    resp_json.get("usage") if isinstance(resp_json, dict) else None
-                                ),
-                                rejected=not 200 <= response.status_code < 300,
+                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
+                            )
+                        elif cache_rounds and hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                            prefix_tracker.note_unrecorded_cache_use(
+                                cr_tokens + cw_tokens,
+                                cache_usage_reported=_cache_confirmed_empty(cache_rounds),
                             )
 
                         # Cache response under the SAME key it was looked up by:

@@ -387,6 +387,21 @@ def test_unknown_model_of_an_unknown_family_stays_at_the_labelled_blended_rate(m
         ),
         # A priced model behind the OpenAI wire: the catalog row names the vendor.
         ("headroom-test-model", "", "headroom-test-model", "anthropic", 0.1),
+        # Claude releases that bill cache hits below 0.1x keep their own ratio.
+        (
+            "team-sonnet",
+            '{"team-sonnet": "claude-sonnet-5-5-headroom-test"}',
+            "claude-sonnet-5-5-headroom-test",
+            "anthropic",
+            0.05,
+        ),
+        (
+            "team-fable",
+            '{"team-fable": "claude-fable-5-2-headroom-test"}',
+            "claude-fable-5-2-headroom-test",
+            "anthropic",
+            0.025,
+        ),
     ],
 )
 def test_catalogued_model_without_cache_rates_behind_the_openai_wire(

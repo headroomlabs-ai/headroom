@@ -65,7 +65,8 @@ CACHE_WRITE_MULTIPLIER_1H: float = 2.0
 
 #: Anthropic prompt-cache read multiplier: a ``cache_read`` token costs
 #: 0.1x a plain input token. Input to the net-cost mutation formula
-#: (#856). Mirrors the Rust ``pub const``.
+#: (#856). Mirrors the Rust ``pub const``. Some models bill less; pass
+#: ``read_multiplier=cache_read_multiplier(model)`` for those.
 CACHE_READ_MULTIPLIER: float = 0.1
 
 
@@ -152,6 +153,7 @@ class CompressionPolicy:
         p_alive: float,
         *,
         write_multiplier: float | None = None,
+        read_multiplier: float | None = None,
     ) -> float:
         """Net gain (in plain-input-token cost units) of a mutation that
         removes ``delta_t`` tokens from a message whose cached suffix is
@@ -173,7 +175,7 @@ class CompressionPolicy:
         conservative full-penalty assumption — same as Rust).
         """
         w = CACHE_WRITE_MULTIPLIER if write_multiplier is None else write_multiplier
-        r = CACHE_READ_MULTIPLIER
+        r = CACHE_READ_MULTIPLIER if read_multiplier is None else read_multiplier
         dt = max(0, delta_t)
         suffix = max(0, suffix_tokens)
         # Python max()/min() propagate NaN from the first argument, unlike
@@ -190,6 +192,7 @@ class CompressionPolicy:
         p_alive: float,
         *,
         write_multiplier: float | None = None,
+        read_multiplier: float | None = None,
     ) -> bool:
         """Decision form of :meth:`net_mutation_gain`: mutate iff the
         gain is strictly positive."""
@@ -200,6 +203,7 @@ class CompressionPolicy:
                 expected_reads,
                 p_alive,
                 write_multiplier=write_multiplier,
+                read_multiplier=read_multiplier,
             )
             > 0.0
         )
@@ -210,6 +214,7 @@ class CompressionPolicy:
         suffix_tokens: int,
         *,
         write_multiplier: float | None = None,
+        read_multiplier: float | None = None,
     ) -> float:
         """Remaining-read count at which a warm-cache (``p_alive=1``)
         mutation breaks even::
@@ -226,7 +231,7 @@ class CompressionPolicy:
         if delta_t <= 0:
             return 0.0
         w = CACHE_WRITE_MULTIPLIER if write_multiplier is None else write_multiplier
-        r = CACHE_READ_MULTIPLIER
+        r = CACHE_READ_MULTIPLIER if read_multiplier is None else read_multiplier
         return ((w - r) / r) * (float(max(0, suffix_tokens)) / float(delta_t))
 
 

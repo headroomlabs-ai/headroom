@@ -131,6 +131,19 @@ class TestAnthropicCacheOptimizer:
         assert savings >= 0.0
         assert savings <= 100.0
 
+    def test_estimate_savings_uses_model_read_multiplier(self, optimizer, context):
+        """Opus 5.5 reads cost 0.05x, so the same prompt saves 95/90 as much."""
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant. " * 500},
+            {"role": "user", "content": "Hello!"},
+        ]
+        opus_5_5 = OptimizationContext(provider="anthropic", model="claude-opus-5-5")
+
+        base = optimizer.estimate_savings(messages, context)
+        savings = optimizer.estimate_savings(messages, opus_5_5)
+        assert base > 0.0
+        assert savings == pytest.approx(base * 95.0 / 90.0)
+
     def test_content_block_format(self, optimizer, context):
         """Test handling of content block format."""
         messages = [
@@ -181,4 +194,6 @@ class TestAnthropicCacheOptimizer:
         """Test cache-related constants."""
         assert optimizer.get_cache_write_cost_multiplier() == 1.25
         assert optimizer.get_cache_read_cost_multiplier() == 0.10
+        assert optimizer.get_cache_read_cost_multiplier("claude-sonnet-5-5") == 0.05
+        assert optimizer.get_cache_read_cost_multiplier("claude-fable-5-1") == 0.025
         assert optimizer.get_cache_ttl_seconds() == 300

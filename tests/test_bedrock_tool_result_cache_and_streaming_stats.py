@@ -379,9 +379,11 @@ class TestStreamingCacheStatsCompletion:
             assert len(message_starts) == 1
 
     @pytest.mark.asyncio
-    async def test_terminal_message_delta_omits_zero_cache_fields(self):
-        """If only input_tokens came back (no caching engaged), the trailing
-        message_delta should include input_tokens but no empty cache_* keys."""
+    async def test_terminal_message_delta_keeps_reported_zero_cache_fields(self):
+        """Bedrock reported both cache counters as 0 (nothing cached): the
+        trailing message_delta keeps them, so the next turn is known cold.
+        (A Usage without the counters leaves them out; see
+        tests/test_litellm_cache_zero_counters.py.)"""
         with (
             patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as mock_acomp,
             patch("headroom.backends.litellm._fetch_bedrock_inference_profiles", return_value={}),
@@ -403,8 +405,8 @@ class TestStreamingCacheStatsCompletion:
             message_deltas = [e for e in events if e.event_type == "message_delta"]
             usage = message_deltas[0].data["usage"]
             assert usage["input_tokens"] == 42
-            assert "cache_read_input_tokens" not in usage
-            assert "cache_creation_input_tokens" not in usage
+            assert usage["cache_read_input_tokens"] == 0
+            assert usage["cache_creation_input_tokens"] == 0
 
 
 class TestSystemFieldCacheControl:

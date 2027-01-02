@@ -392,3 +392,71 @@ def test_a_skipped_snapshot_blames_no_change_that_did_not_happen(
     assert [(row["cause"], row["detail"]) for row in rows] == [unexplained] * 2, rows
     assert [noted.is_miss for _, noted in attributions] == [False, True, True]
     assert [noted.cause for _, noted in attributions[1:]] == ["unknown", "unknown"]
+
+
+@pytest.mark.parametrize("backend", [False, True], ids=["direct", "backend"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_a_rejected_request_leaves_its_miss_to_the_retry(
+    attributions: list[tuple[Any, Any]], stream: bool, backend: bool
+) -> None:
+    """Turn 2 adds a tool and is refused, then sent again: one miss, for the answered request."""
+    refusal = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}
+    asked: list[int] = []
+
+    def refused() -> bool:
+        asked.append(1)
+        return len(asked) == 2
+
+    translating = _backend()
+    real_send, real_stream = translating.send_message, translating.stream_message
+
+    async def send(body: dict, headers: dict) -> BackendResponse:
+        if refused():
+            return BackendResponse(body=refusal, status_code=400, error="bad")
+        return await real_send(body, headers)
+
+    async def stream_events(body: dict, headers: dict) -> AsyncIterator[StreamEvent]:
+        if refused():
+            yield StreamEvent(event_type="error", data=refusal, raw_sse=_sse(refusal))
+            return
+        async for event in real_stream(body, headers):
+            yield event
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if refused():
+            return httpx.Response(400, json=refusal)
+        if stream:
+            content = "".join(_sse(e) for e in _sse_events(MODEL)).encode()
+            return httpx.Response(
+                200, content=content, headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json=_message(MODEL))
+
+    translating.send_message, translating.stream_message = send, stream_events
+    overrides = {"backend": "anyllm", "anyllm_provider": "anthropic"} if backend else {}
+    tools2 = TOOLS1 + [_tool("WebSearch")]
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=translating):
+        app = create_app(_config(**overrides))
+        with TestClient(app) as client:
+            mock = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+            app.state.proxy.http_client = app.state.proxy.http_client_h1 = mock
+            for messages, tools in ((TURN1, TOOLS1), (TURN2, tools2), (TURN2, tools2)):
+                client.post(
+                    "/v1/messages",
+                    json={
+                        "model": BACKEND_MODEL if backend else MODEL,
+                        "max_tokens": 20,
+                        "system": SYSTEM,
+                        "tools": tools,
+                        "messages": messages,
+                        "stream": stream,
+                    },
+                    headers={
+                        "x-api-key": "sk-ant-test",
+                        "anthropic-version": "2023-06-01",
+                        "x-headroom-session-id": "refused",
+                    },
+                )
+    assert len(asked) == 3
+    _assert_tools_added(list(app.state.proxy.metrics.cache_miss_recent), "tool:WebSearch")
+    assert [noted.is_miss for _, noted in attributions] == [False, True]

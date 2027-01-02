@@ -242,7 +242,14 @@ def _new_round_state(sse_dialect: str) -> dict[str, Any]:
 
 def _add_round_usage(stream_state: dict[str, Any], round_usage: dict[str, Any]) -> None:
     """Add a server-side continuation round's usage to the turn's totals."""
+    if not round_usage.get("cache_usage_reported"):
+        # Zeros claim a cold cache only when every round reported its counters.
+        stream_state["cache_usage_reported"] = False
     for key, value in round_usage.items():
+        if key == "cache_usage_reported":
+            # A flag, not a count: a later round's zeros do not fill in
+            # counters the first round left out.
+            continue
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # Gemini may report a counter as null; it adds nothing.
             stream_state[key] = (stream_state.get(key) or 0) + value
@@ -482,7 +489,8 @@ class StreamingMixin:
                             if value > usage_int(usage_found.get(key)):
                                 usage_found[key] = value
                         # Counts reported only here still say whether the
-                        # cache was cold.
+                        # cache was cold; the max above keeps a hit from
+                        # message_start, so explicit zeros here cannot hide it.
                         if _note_cache_counters(stream_state, delta_usage):
                             usage_found["cache_usage_reported"] = 1
                         # Their TTL split too, or one-hour writes price as five-minute.
@@ -1456,6 +1464,11 @@ class StreamingMixin:
                     max_frozen_messages=max_frozen_messages_for_injected_memory(
                         injected_memory_text
                     ),
+                    cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
+                )
+            elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                prefix_tracker.note_unrecorded_cache_use(
+                    cache_read_tokens + tracker_cache_write,
                     cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
                 )
         else:
@@ -2815,16 +2828,16 @@ class StreamingMixin:
                         if "input_tokens" in usage:
                             stream_state["input_tokens"] = usage["input_tokens"]
                             stream_state["backend_input_tokens"] = usage["input_tokens"]
-                        if "cache_read_input_tokens" in usage:
-                            stream_state["cache_read_input_tokens"] = usage[
-                                "cache_read_input_tokens"
-                            ]
-                        if "cache_creation_input_tokens" in usage:
-                            stream_state["cache_creation_input_tokens"] = usage[
-                                "cache_creation_input_tokens"
-                            ]
+                        # Usage is cumulative: keep the larger cache count, so
+                        # zeros here never turn a message_start hit into a
+                        # cold-looking turn.
                         if _note_cache_counters(stream_state, usage):
                             stream_state["cache_usage_reported"] = True
+                        for key in _CACHE_COUNTERS:
+                            if key in usage:
+                                stream_state[key] = max(
+                                    usage_int(usage[key]), usage_int(stream_state.get(key))
+                                )
                     _note_cache_use(prefix_tracker, stream_state)
 
                     # Handle errors
@@ -2961,6 +2974,11 @@ class StreamingMixin:
                             max_frozen_messages=max_frozen_messages_for_injected_memory(
                                 injected_memory_text
                             ),
+                            cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
+                        )
+                    elif hasattr(prefix_tracker, "note_unrecorded_cache_use"):
+                        prefix_tracker.note_unrecorded_cache_use(
+                            cache_read_tokens + cache_write_tokens,
                             cache_usage_reported=bool(stream_state.get("cache_usage_reported")),
                         )
                 else:
