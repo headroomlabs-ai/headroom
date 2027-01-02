@@ -105,14 +105,16 @@ def test_chat_upstream_reconstruction_base_fails_head_passes() -> None:
     ]:
         client, captured = _build_openai_client()
         response = client.post(endpoint, headers=headers, json=body)
-        assert response.status_code == 200, response.text
-
-        assert captured["method"] == "POST"
         if headers["x-headroom-base-url"] == base_fail:
-            _assert_path(captured, "/v1/chat/completions")
-        else:
-            _assert_origin(captured, "https://api.deepseek.com")
-            _assert_path(captured, "/chat/completions")
+            # A base URL that cannot be read is refused, not replaced by the configured upstream.
+            assert response.status_code == 400, response.text
+            assert "method" not in captured
+            continue
+
+        assert response.status_code == 200, response.text
+        assert captured["method"] == "POST"
+        _assert_origin(captured, "https://api.deepseek.com")
+        _assert_path(captured, "/chat/completions")
 
 
 def test_responses_upstream_reconstruction_base_fails_head_passes() -> None:
@@ -134,14 +136,16 @@ def test_responses_upstream_reconstruction_base_fails_head_passes() -> None:
     ]:
         client, captured = _build_openai_client()
         response = client.post(endpoint, headers=headers, json=body)
-        assert response.status_code == 200, response.text
-
-        assert captured["method"] == "POST"
         if headers["x-headroom-base-url"] == base_fail:
-            _assert_path(captured, "/v1/responses")
-        else:
-            _assert_origin(captured, "https://api.deepseek.com")
-            _assert_path(captured, "/responses")
+            # A base URL that cannot be read is refused, not replaced by the configured upstream.
+            assert response.status_code == 400, response.text
+            assert "method" not in captured
+            continue
+
+        assert response.status_code == 200, response.text
+        assert captured["method"] == "POST"
+        _assert_origin(captured, "https://api.deepseek.com")
+        _assert_path(captured, "/responses")
 
 
 def test_direct_v1_paths_are_preserved() -> None:
@@ -223,7 +227,7 @@ def test_opencode_zen_reconstructed_chat_path_records_zen_provider() -> None:
     assert outcome.model == "zen-model"
 
 
-def test_non_http_base_url_falls_back_to_v1() -> None:
+def test_non_http_base_url_is_refused() -> None:
     cases = [
         (
             _OPENAI_CHAT_PATH,
@@ -233,7 +237,6 @@ def test_non_http_base_url_falls_back_to_v1() -> None:
                 "x-headroom-base-url": "ws://api.deepseek.com",
                 "x-headroom-original-path": "/chat/completions",
             },
-            "/v1/chat/completions",
         ),
         (
             _OPENAI_RESPONSES_PATH,
@@ -243,16 +246,14 @@ def test_non_http_base_url_falls_back_to_v1() -> None:
                 "x-headroom-base-url": "wss://api.deepseek.com",
                 "x-headroom-original-path": "/responses",
             },
-            "/v1/responses",
         ),
     ]
 
-    for endpoint, body, headers, expected_path in cases:
+    for endpoint, body, headers in cases:
         client, captured = _build_openai_client()
         response = client.post(endpoint, headers=headers, json=body)
-        assert response.status_code == 200, response.text
-        assert captured["method"] == "POST"
-        _assert_path(captured, expected_path)
+        assert response.status_code == 400, response.text
+        assert "method" not in captured
 
 
 def test_invalid_original_path_falls_back_to_v1() -> None:
