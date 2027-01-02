@@ -66,7 +66,7 @@ def _anthropic_turn(content: list[dict[str, Any]], stop_reason: str) -> dict[str
 
 async def _call_tool_as(
     tmp_path, backend: LocalBackend, user_id: str, tool: str, args: dict[str, Any]
-) -> None:
+) -> dict[str, Any]:
     app = create_app(
         ProxyConfig(
             anthropic_api_url="https://anthropic.invalid",
@@ -131,6 +131,14 @@ async def _call_tool_as(
     assert response.status_code == 200
     # The proxy ran the tool and continued the turn.
     assert len(sent) == 2
+    result = next(
+        block
+        for message in sent[1]["messages"]
+        if isinstance(message["content"], list)
+        for block in message["content"]
+        if block.get("type") == "tool_result" and block.get("tool_use_id") == "toolu_1"
+    )
+    return json.loads(result["content"])
 
 
 @pytest.mark.parametrize(
@@ -175,3 +183,53 @@ async def test_user_can_still_change_own_memory(
     else:
         assert old is not None
         assert old.superseded_by is not None
+
+
+async def test_stale_memory_update_guides_the_proxy_client_to_the_current_version(
+    tmp_path, monkeypatch, backend: LocalBackend
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    try:
+        original = await backend.save_memory(content="Deploy from blue", user_id="demo")
+        updated = await _call_tool_as(
+            tmp_path,
+            backend,
+            "demo",
+            "memory_update",
+            {"memory_id": original.id, "new_content": "Deploy from green"},
+        )
+        assert updated["status"] == "updated"
+        newest_id = updated["memory_id"]
+
+        stale = await _call_tool_as(
+            tmp_path,
+            backend,
+            "demo",
+            "memory_update",
+            {"memory_id": original.id, "new_content": "Deploy after approval"},
+        )
+        assert stale == {
+            "status": "error",
+            "error": "memory_version_conflict",
+            "message": "This memory version has already been replaced. Use memory_search "
+            "to read the current version, then retry with its ID.",
+        }
+
+        found = await _call_tool_as(tmp_path, backend, "demo", "memory_search", {"query": "Deploy"})
+        assert [(m["id"], m["content"]) for m in found["memories"]] == [
+            (newest_id, "Deploy from green")
+        ]
+        retry = await _call_tool_as(
+            tmp_path,
+            backend,
+            "demo",
+            "memory_update",
+            {"memory_id": found["memories"][0]["id"], "new_content": "Deploy after approval"},
+        )
+        assert retry["status"] == "updated"
+        latest = await backend.get_user_memories("demo")
+        assert [(item.id, item.content) for item in latest] == [
+            (retry["memory_id"], "Deploy after approval")
+        ]
+    finally:
+        await backend.close()

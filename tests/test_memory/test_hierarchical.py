@@ -359,6 +359,35 @@ class TestSQLiteMemoryStore:
         assert history[2].content == "Version 3"
 
     @pytest.mark.asyncio
+    async def test_stale_version_cannot_be_superseded_again(self, store):
+        other_writer = SQLiteMemoryStore(store.db_path)
+        original = Memory(content="First version", user_id="alice")
+        await store.save(original)
+        stale = await other_writer.get(original.id)
+        assert stale is not None and stale.is_current
+
+        winner = await store.supersede(
+            original.id, Memory(content="Second version", user_id="alice")
+        )
+        rejected = Memory(content="Conflicting edit", user_id="alice")
+        with pytest.raises(ValueError, match="already superseded"):
+            await other_writer.supersede(stale.id, rejected)
+
+        reopened = SQLiteMemoryStore(store.db_path)
+        history = await reopened.get_history(original.id, include_future=True)
+        assert [memory.id for memory in history] == [original.id, winner.id]
+        assert await reopened.get(rejected.id) is None
+        assert rejected.supersedes is None
+        assert [memory.id for memory in await reopened.query(MemoryFilter(user_id="alice"))] == [
+            winner.id
+        ]
+
+        next_version = Memory(content="Third version", user_id="alice")
+        await other_writer.supersede(winner.id, next_version)
+        history = await reopened.get_history(original.id, include_future=True)
+        assert [memory.id for memory in history] == [original.id, winner.id, next_version.id]
+
+    @pytest.mark.asyncio
     async def test_clear_scope(self, store):
         """Test clearing memories at a scope level."""
         # Create memories at different scopes

@@ -394,6 +394,10 @@ class MemoryStore(Protocol):
 
         Returns:
             The saved new memory with lineage fields populated.
+
+        Raises:
+            MemoryVersionConflictError: If the store detects that the old memory already has
+                a successor.
         """
         ...
 

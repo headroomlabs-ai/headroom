@@ -94,7 +94,7 @@ from headroom.memory.factory import create_memory_system
 # Data models (internal)
 # =============================================================================
 from headroom.memory.models import Memory as MemoryModel
-from headroom.memory.models import ScopeLevel
+from headroom.memory.models import MemoryVersionConflictError, ScopeLevel
 
 # =============================================================================
 # Protocol interfaces (ports)
@@ -212,6 +212,7 @@ __all__ = [
     # Data models (internal)
     # =========================================================================
     "MemoryModel",  # Internal memory model (renamed from Memory)
+    "MemoryVersionConflictError",
     "ScopeLevel",
     # =========================================================================
     # Protocol interfaces (ports)
