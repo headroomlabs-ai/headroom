@@ -81,6 +81,34 @@ def test_cache_safety_prefix_monotonic():
     assert is_prefix_monotonic(blocks) is True
 
 
+def test_fold_resolves_to_the_first_visible_occurrence_of_its_anchor():
+    for earlier, later in [
+        ("Integration results", "Integration results"),
+        ("Compilation phase alpha", "Compilation phase bravo"),
+        ("    module utils (old)", "module utils"),
+        ("Building tests now", "Building tests..."),
+    ]:
+        first = earlier + "\n" + _code("old", 3)
+        second = later + "\n" + _code("new", 3)
+        blocks = [_blk(first + "\n" + second, 1, protected=True), _blk(second, 2)]
+        out, stats = dedup_blocks(blocks)
+
+        _reconstruct(blocks, out)
+        # Keep the ambiguous line, but still fold the uniquely anchored tail.
+        assert stats["spans_folded"] == 1
+        assert out[1].text.startswith(later + "\n[↑3L")
+        assert is_prefix_monotonic(blocks)
+
+
+def test_renumbered_fold_does_not_point_at_an_earlier_section():
+    first = "10:Build result\n11:compile failed for target A\n12:exit code 1"
+    second = "40:Build result\n41:compile passed for target B\n42:exit code 0"
+    later = "45:Build result\n46:compile passed for target B\n47:exit code 0"
+    blocks = [_blk(first + "\n" + second, 1), _blk(later, 2)]
+    out, _ = dedup_blocks(blocks)
+    _reconstruct_numbered(blocks, out)
+
+
 def test_below_min_lines_not_folded():
     span = _code("", 2)  # below min_lines (3)
     blocks = [_blk(span, 1), _blk(span, 2)]
@@ -285,6 +313,62 @@ def test_apply_dedups_reread_and_keeps_prefix_stable():
         ]
 
     assert _tool_texts(out2)[:1] == _tool_texts(out1)  # t1 block byte-identical
+
+
+def test_anchor_is_scoped_to_message_across_tool_results():
+    failed = "Integration results\nFAILED test_save_customer_record\nFAILED test_close_order"
+    passed = failed.replace("FAILED", "PASSED")
+    both = _toolmsg(failed, "left")
+    both["content"].extend(_toolmsg(passed, "right")["content"])
+    messages = [
+        {"role": "user", "content": "compare both runs"},
+        both,
+        {"role": "assistant", "content": "show one run"},
+        _toolmsg(passed, "again"),
+    ]
+
+    out = _apply_fresh(messages)
+    assert out[-1]["content"][0]["content"] == passed
+
+
+def test_apply_recovers_excerpt_from_emitted_multipart_message():
+    failed = "Integration results\nFAILED test_save_customer_record\nFAILED test_close_order"
+    passed = failed.replace("FAILED", "PASSED")
+    summary = "Coverage increased to 97%\nBuild accepted for staging"
+    excerpt = "PASSED test_close_order\n" + summary
+    for heading in ["PASSED test_close_order", "Unrelated results"]:
+        old = heading + "\nCoverage still at 5%\nBuild failed for staging"
+        parts = [{"type": "text", "text": "old report"}, {"type": "text", "text": old}]
+        both = _toolmsg(parts, "left")
+        both["content"].extend(_toolmsg(passed + "\n" + summary, "right")["content"])
+        messages = [
+            _toolmsg(failed + "\n" + passed, "runs"),
+            both,
+            _toolmsg(excerpt, "latest"),
+        ]
+        out = _apply_fresh(messages)
+        left, right = out[1]["content"]
+        assert left["content"] == parts
+        # Look up the pointer in the actual emitted text, in display order.
+        visible = [part["text"] for part in left["content"]] + [right["content"]]
+        ref = _blk("\n".join(visible), 1, protected=True)
+        later = out[2]["content"][0]["content"]
+        _reconstruct([ref, _blk(excerpt, 2)], [ref, _blk(later, 2)])
+        if heading == "Unrelated results":
+            assert "[↑3L same as msg 1" in later
+
+
+def test_preserved_text_is_never_a_fold_target():
+    old = "PASSED test_close_order\nCoverage still at 5%\nBuild failed for staging"
+    text = {"type": "text", "text": old}
+    multipart = _toolmsg([text, {"type": "text", "text": "details"}], "left")["content"][0]
+    for preceding in [multipart, text]:
+        new = old.replace("still at 5%", "now at 97%").replace("failed", "passed")
+        both = _toolmsg([{"type": "text", "text": new}], "right")
+        both["content"].insert(0, preceding)
+        out = _apply_fresh([both, _toolmsg(new + "\n" + old, "again")])
+        assert out[0] == both
+        assert out[1]["content"][0]["content"] == new + "\n" + old
 
 
 def test_apply_no_dedup_when_flag_off():

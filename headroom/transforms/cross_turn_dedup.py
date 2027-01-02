@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 __all__ = ["DedupBlock", "dedup_blocks", "is_prefix_monotonic"]
 
@@ -101,6 +101,9 @@ class DedupBlock:
     text: str
     turn: int
     protected: bool = False
+    # Visible parts before this block, since the previous indexed sibling.
+    # They can shadow a prefix but are never rewritten or used as targets.
+    preceding_text: tuple[str, ...] = ()
 
 
 def _is_trivial(line: str) -> bool:
@@ -127,6 +130,16 @@ def _is_trivial(line: str) -> bool:
     }
 
 
+_ANCHOR_LIMIT = 20
+
+
+def _anchor(text: str) -> str:
+    """Clip stripped, unnumbered content to the prefix printed in a pointer."""
+    if len(text) > _ANCHOR_LIMIT:
+        return text[: _ANCHOR_LIMIT - 3] + "..."
+    return text
+
+
 def _pointer(span: list[str], ref_turn: int, delta: int = 0) -> str:
     """A one-line, obviously-a-reference marker naming the in-context original.
 
@@ -144,9 +157,7 @@ def _pointer(span: list[str], ref_turn: int, delta: int = 0) -> str:
     # left uncompressed. Trimming the pointer + MIN_LINES=3 lets those pay off
     # (~4.3% -> ~6% lossless on Opus). Still no hash= token (in-context recovery)
     # and keeps a short first-line anchor so the model can locate the original.
-    anchor = next((_num_and_key(ln)[2].strip() for ln in span if ln.strip()), "")
-    if len(anchor) > 20:
-        anchor = anchor[:17] + "..."
+    anchor = _anchor(_num_and_key(span[0])[2].strip())
     if delta:
         return f"[↑{len(span)}L same as msg {ref_turn} {delta:+d}L: {anchor!r}]"
     return f"[↑{len(span)}L same as msg {ref_turn}: {anchor!r}]"
@@ -156,18 +167,31 @@ def _index_lines(
     lines: list[str | None],
     block_pos: int,
     anchor_index: dict[str, list[tuple[int, int]]],
+    seen_prefixes: dict[int, set[str]],
 ) -> None:
-    """Record each non-trivial line's (block_pos, line_idx) as a future anchor.
+    """Index non-trivial lines locatable by their displayed prefix in this message.
 
     Keeps first-seen order and caps the candidate list per line. Only VERBATIM
     (surviving) lines should be passed here — never the lines of a span that was
     replaced by a pointer. Indexed by the line-number-stripped ``match_key`` so a
     later renumbered re-read of the same content finds this anchor."""
+    visible = seen_prefixes[_ANCHOR_LIMIT]
     for li, ln in enumerate(lines):
         if ln is None:
             continue
         _, key, content = _num_and_key(ln)
-        if _is_trivial(content):
+        text = content.strip()
+        # Recovery takes the first line starting with the displayed prefix.
+        # Index only prefix lengths we actually encounter (usually just 17),
+        # including earlier lines when a shorter anchor first appears.
+        prefix = _anchor(text).removesuffix("...")
+        size = len(prefix)
+        if size not in seen_prefixes:
+            seen_prefixes[size] = {row[:size] for row in visible}
+        shadowed = prefix in seen_prefixes[size]
+        for n, seen in seen_prefixes.items():
+            seen.add(text[:n])
+        if shadowed or _is_trivial(text):
             continue
         bucket = anchor_index.setdefault(key, [])
         if len(bucket) < MAX_ANCHOR_CANDIDATES:
@@ -248,13 +272,22 @@ def dedup_blocks(
         anchor_index: dict[str, list[tuple[int, int]]] = {}
         out_blocks: list[DedupBlock] = []
 
+        # A single message can contain multiple tool_result blocks.
+        seen_prefixes: dict[int, set[str]] = {}
         for blk in blocks:
+            if not out_blocks or out_blocks[-1].turn != blk.turn:
+                seen_prefixes = {_ANCHOR_LIMIT: set()}
+            for part in blk.preceding_text:
+                for line in part.split("\n"):
+                    text = _num_and_key(line)[2].strip()
+                    for size, seen in seen_prefixes.items():
+                        seen.add(text[:size])
             lines = blk.text.split("\n")
 
             if blk.protected:
                 # Never rewrite; still a valid verbatim reference target.
                 verbatim: list[str | None] = list(lines)
-                _index_lines(verbatim, len(corpus), anchor_index)
+                _index_lines(verbatim, len(corpus), anchor_index, seen_prefixes)
                 corpus.append(verbatim)
                 out_blocks.append(blk)
                 continue
@@ -291,9 +324,9 @@ def dedup_blocks(
             # Index only the surviving verbatim lines of THIS block (first-seen).
             # None entries (folded spans) are kept in place so positions stay
             # aligned with ``corpus``; _index_lines skips them.
-            _index_lines(verbatim, len(corpus), anchor_index)
+            _index_lines(verbatim, len(corpus), anchor_index, seen_prefixes)
             corpus.append(verbatim)
-            out_blocks.append(DedupBlock(text="\n".join(out), turn=blk.turn, protected=False))
+            out_blocks.append(replace(blk, text="\n".join(out)))
 
         return out_blocks, stats
     except Exception as e:  # never break the proxy
