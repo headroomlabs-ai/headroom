@@ -301,9 +301,9 @@ def test_kill_switch_keys_deferred_tools_again(monkeypatch) -> None:  # noqa: AN
 
     assert after["tracker"] is not before["tracker"]
     assert after["frozen"] == 0
-    # The cost the fix removes: the re-run compressed reads that were
-    # forwarded verbatim, so the provider read none of the history back.
-    assert after["read"] == 0
+    # The new tracker holds no copy of the history, so it is recomputed as it
+    # was forwarded, and the provider still reads it back.
+    assert after["read"] > 0
 
 
 def test_runtime_env_override_keys_deferred_tools_again() -> None:

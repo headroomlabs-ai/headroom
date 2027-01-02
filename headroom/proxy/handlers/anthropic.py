@@ -2419,15 +2419,19 @@ class AnthropicHandlerMixin:
             previous_original_messages = prefix_tracker.get_last_original_messages()
             previous_forwarded_messages = prefix_tracker.get_last_forwarded_messages()
             frozen_message_count = prefix_tracker.get_frozen_message_count()
-            # An earlier turn exists but no copy of it does: the conversation
+            # An earlier turn exists but no record of it does: the conversation
             # outlived its tracker (a long break, a restart, the memory budget)
             # or never came through this process.
             _prefix_lost = (
                 not previous_forwarded_messages
+                and frozen_message_count == 0
+                # Which Reads matured is session state the request does not hold.
+                and not self.config.read_maturation
                 and retains_content()
                 and any(m.get("role") == "assistant" for m in original_client_messages)
                 and original_client_messages[-1].get("role") != "assistant"
             )
+            _prefix_recomputed = False
             # Pre-strict-override tracker truth: >0 only when a provider cache
             # prefix was actually confirmed (or restored) for this session.
             tracker_frozen_count = frozen_message_count
@@ -2715,8 +2719,10 @@ class AnthropicHandlerMixin:
                                         model=model,
                                         kwargs=_replay_kwargs,
                                         # Hook input is per message; the memo key
-                                        # cannot see it.
-                                        use_memo=not (biases or protect),
+                                        # cannot see it. Outside replay mode this
+                                        # runs once per loss, so nothing is kept.
+                                        use_memo=prefix_replay_enabled()
+                                        and not (biases or protect),
                                         budget_seconds=None
                                         if prefix_replay_enabled()
                                         else LOST_PREFIX_BUDGET_SECONDS,
@@ -2724,14 +2730,14 @@ class AnthropicHandlerMixin:
                                     timeout=COMPRESSION_TIMEOUT_SECONDS,
                                 )
                         except ReplayBudgetExceededError as e:
-                            _prefix_lost = False
                             logger.warning("[%s] %s; treating it as new", request_id, e)
                     if replayed is not None:
                         optimized_messages = replayed.messages
                         transforms_applied = replayed.transforms_applied
                         pipeline_timing = replayed.timing
                         optimized_tokens = tokenizer.count_messages(optimized_messages)
-                        if _prefix_lost:
+                        if not prefix_replay_enabled():
+                            _prefix_recomputed = True
                             # What the provider may hold; later steps must not touch it.
                             frozen_message_count = tail_spans(messages)[-1][0]
                             logger.info(
@@ -3248,7 +3254,7 @@ class AnthropicHandlerMixin:
                 optimized_tokens > original_tokens
                 and not is_cache_mode(self.config.mode)
                 and not _overlay_replayed
-                and not _prefix_lost
+                and not _prefix_recomputed
                 and not prefix_replay_enabled()
             ):
                 logger.warning(

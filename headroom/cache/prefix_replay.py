@@ -28,7 +28,9 @@ conversation outlives its request.
 ``track`` mode uses the same recomputation once, for a conversation whose
 stored copy is gone (a break longer than the copy is kept, a restart, the
 memory budget). Its turns were compressed tail by tail too, so the result is
-what was sent before, and the provider's cache still matches.
+normally what was sent before, and the provider's cache still matches. A turn
+that was sent another way (raw under load, or before Kompress had loaded)
+comes out different and is written to the cache again from there.
 """
 
 from __future__ import annotations
@@ -381,13 +383,17 @@ def _replay_tails(
     last_result = None
     pos = 0
     started = time.monotonic()
+    slowest = 0.0
     for start, end in tail_spans(stripped, breaks):
         out.extend(copy.deepcopy(stripped[pos:start]))  # assistant messages pass through
         key = _chain(key, stripped[pos:end])
         live = end == len(stripped)
         cached = None if live or memo is None else memo.get(key)
         if cached is None:
-            if budget_seconds is not None and time.monotonic() - started > budget_seconds:
+            # A run cannot be interrupted, so expect the next to take as long
+            # as the slowest so far.
+            run_started = time.monotonic()
+            if budget_seconds is not None and run_started - started + slowest > budget_seconds:
                 raise ReplayBudgetExceededError(
                     f"recomputing the prefix stopped after {budget_seconds:g} s, "
                     f"at message {start} of {len(stripped)}"
@@ -399,6 +405,7 @@ def _replay_tails(
                 )
             finally:
                 _recomputing.reset(token)
+            slowest = max(slowest, time.monotonic() - run_started)
             segment = compressed[start:]
             if len(compressed) != end:
                 # The pipeline dropped or added messages; the tail cannot be lined
