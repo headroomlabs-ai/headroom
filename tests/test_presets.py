@@ -247,6 +247,23 @@ def test_worker_app_factory_applies_preset(monkeypatch):
     assert config.disable_kompress is True
 
 
+@pytest.mark.parametrize(("worker", "expected"), [(False, 1), (True, 0)])
+def test_app_factory_logs_the_preset_only_outside_workers(monkeypatch, caplog, worker, expected):
+    # `headroom proxy --workers N` logs the preset in the parent; its workers
+    # must not repeat it. A factory launched directly still logs it.
+    pytest.importorskip("fastapi")
+    from headroom.proxy import server
+
+    monkeypatch.setenv(presets.PRESET_ENV, "gateway-stateless")
+    if worker:
+        monkeypatch.setenv(server._MULTI_WORKER_CONFIG_ENV, "{}")
+    monkeypatch.setattr(server, "create_app", lambda config: config)
+    with patch.dict(os.environ), caplog.at_level("INFO", logger=presets.logger.name):
+        server.create_app_from_env()
+    lines = [r for r in caplog.records if r.getMessage().startswith("Preset gateway-stateless:")]
+    assert len(lines) == expected
+
+
 def test_doctor_shows_sources():
     check = check_preset({presets.PRESET_ENV: "provider", "HEADROOM_CCR_BACKEND": "redis"})
     assert check.summary.startswith("provider")
