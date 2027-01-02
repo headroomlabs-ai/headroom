@@ -269,6 +269,31 @@ class SQLiteMemoryStore:
             metadata=json.loads(row["metadata"]) if row["metadata"] else {},
         )
 
+    def find_entity_reference_sources(self, user_id: str, names: set[str]) -> dict[str, str]:
+        """Find a surviving memory ID for each referenced lowercase entity name."""
+        pending = set(names)
+        sources: dict[str, str] = {}
+        if not pending:
+            return sources
+
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, entity_refs FROM memories WHERE user_id = ? AND entity_refs != '[]'",
+                (user_id,),
+            )
+            for row in rows:
+                try:
+                    refs = normalize_entity_refs(json.loads(row["entity_refs"]))
+                except (ValueError, TypeError):
+                    continue
+                matched = pending.intersection(name.lower() for name in refs)
+                for name in matched:
+                    sources[name] = row["id"]
+                pending.difference_update(matched)
+                if not pending:
+                    break
+        return sources
+
     async def save(self, memory: Memory) -> None:
         """Save or update a memory.
 
